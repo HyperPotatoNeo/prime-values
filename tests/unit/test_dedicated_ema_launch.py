@@ -1,10 +1,12 @@
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import tomllib
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -96,23 +98,74 @@ def test_local_ema_rejects_inconsistent_gpu_ordinal_order(tmp_path, monkeypatch)
         launcher.rl_local(RLConfig.model_validate(raw))
 
 
-def test_local_vllm_route_marker_only_covers_its_launch_address():
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, ["http://127.0.0.1:8000/v1", "http://192.0.2.7:8000/v1"]),
+        ({"host": "192.0.2.7"}, ["http://192.0.2.7:8000/v1"]),
+        ({"host": "::"}, ["http://[::1]:8000/v1"]),
+        ({"port": 8001}, ["http://127.0.0.1:8001/v1"]),
+        ({"ssl_keyfile": "key.pem", "ssl_certfile": "cert.pem"}, ["https://127.0.0.1:8000/v1"]),
+        ({"ssl_keyfile": "key.pem"}, []),
+        ({"headless": True}, []),
+        ({"api_server_count": 0}, []),
+        ({"uds": "/tmp/vllm.sock"}, []),
+    ],
+)
+def test_local_vllm_route_marker_only_covers_its_effective_listener(monkeypatch, overrides, expected):
+    monkeypatch.setattr(
+        launcher.psutil,
+        "net_if_addrs",
+        lambda: {"eth0": [SimpleNamespace(family=socket.AF_INET, address="192.0.2.7")]},
+    )
     raw = request("single_node", 1, 1)
+    raw["inference"]["vllm_extra"] = overrides
     raw["orchestrator"] = {
         "model": {
             "client": {
                 "base_url": [
-                    "http://localhost:8000/v1",
+                    "http://127.0.0.1:8000/v1",
+                    "http://192.0.2.7:8000/v1",
+                    "http://192.0.2.8:8000/v1",
                     "http://remote.example:8000/v1",
-                    "http://localhost:8000/custom",
-                    "http://localhost:8001/v1",
+                    "http://127.0.0.1:8000/custom",
+                    "http://127.0.0.1:8001/v1",
+                    "http://[::1]:8000/v1",
+                    "https://127.0.0.1:8000/v1",
                 ]
             }
         }
     }
     config = RLConfig.model_validate(raw)
-    assert launcher._local_native_vllm_urls(config) == "http://localhost:8000/v1"
+    assert launcher._local_native_vllm_urls(config).split() == expected
     assert launcher._local_native_vllm_urls(config.model_copy(update={"inference": None})) == ""
+
+
+def test_native_default_client_uses_effective_listener():
+    raw = request("single_node", 1, 1)
+    raw["inference"]["vllm_extra"] = {
+        "host": "::",
+        "port": 8443,
+        "ssl_keyfile": "key.pem",
+        "ssl_certfile": "cert.pem",
+    }
+    config = RLConfig.model_validate(raw)
+    assert config.orchestrator.model.client.base_url == ["https://[::1]:8443/v1"]
+    assert launcher._local_native_vllm_urls(config) == "https://[::1]:8443/v1"
+
+
+def test_ambiguous_localhost_does_not_attest_a_single_family_listener(monkeypatch):
+    monkeypatch.setattr(
+        launcher.socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [
+            (socket.AF_INET, 0, 0, "", ("127.0.0.1", 0)),
+            (socket.AF_INET6, 0, 0, "", ("::1", 0, 0, 0)),
+        ],
+    )
+    raw = request("single_node", 1, 1)
+    raw["orchestrator"]["model"] = {"client": {"base_url": ["http://localhost:8000/v1"]}}
+    assert launcher._local_native_vllm_urls(RLConfig.model_validate(raw)) == ""
 
 
 @pytest.mark.parametrize(("outcome", "use_uuid"), [("drain", True), ("crash", False), ("timeout", False)])
@@ -178,7 +231,7 @@ def test_local_ema_role_lifecycle(tmp_path, monkeypatch, outcome, use_uuid):
         assert trainer_env[name] == worker_env[name]
         assert name not in children["value-trainer"][2]
     assert trainer_env["PRIME_RL_EMA_ENDPOINT"] == "127.0.0.1:40103"
-    assert children["orchestrator"][2]["PRIME_RL_NATIVE_VLLM_URLS"] == "http://localhost:8000/v1"
+    assert children["orchestrator"][2]["PRIME_RL_NATIVE_VLLM_URLS"] == "http://127.0.0.1:8000/v1"
     assert "--rdzv-endpoint=localhost:40102" in children["value-trainer"][1]
     assert "--rdzv-endpoint=localhost:40104" in trainer_cmd
     assert "--rdzv-endpoint=localhost:40105" in worker_cmd
@@ -215,6 +268,29 @@ def test_slurm_inference_layouts_keep_ema_nodes(inference_mode, nodes, tmp_path)
     subprocess.run(["bash", "-n"], input=worker, text=True, check=True)
 
 
+@pytest.mark.parametrize("override", ["global", "prefill", "decode", "env", "router", "pre_run"])
+def test_slurm_unverified_backend_wiring_disables_native_marker(override, tmp_path):
+    raw = request("multi_node", 2, 2)
+    raw["weight_broadcast"] = {"type": "nccl"}
+    raw["inference"]["deployment"] = {"type": "disaggregated"}
+    if override == "global":
+        raw["inference"]["vllm_extra"] = {"port": 9001}
+    elif override == "prefill":
+        raw["inference"]["deployment"]["prefill_vllm_overrides"] = {"uds": "/tmp/prefill.sock"}
+    elif override == "decode":
+        raw["inference"]["deployment"]["decode_vllm_overrides"] = {"ssl_keyfile": "key", "ssl_certfile": "cert"}
+    elif override == "env":
+        raw["inference"]["deployment"]["decode_env_vars"] = {"PORT": "9001"}
+    elif override == "router":
+        raw["inference"]["deployment"]["router"] = {"type": "llm-d"}
+    else:
+        raw["slurm"]["pre_run_command"] = "export ALL_ROUTER_ARGS=custom"
+    script = tmp_path / "rl.sbatch"
+    launcher.write_slurm_script(RLConfig.model_validate(raw), tmp_path, script)
+    assert 'readonly NATIVE_VLLM_URLS=""' in script.read_text()
+    subprocess.run(["bash", "-n", str(script)], check=True)
+
+
 def test_slurm_dedicated_ema_route_and_completion(tmp_path):
     raw = request("multi_node", 2, 2)
     raw.update(value_function={}, output_dir=tmp_path)
@@ -225,10 +301,11 @@ def test_slurm_dedicated_ema_route_and_completion(tmp_path):
     launcher.write_slurm_script(RLConfig.model_validate(raw), tmp_path, script_path)
     script = script_path.read_text()
     assert "#SBATCH --nodes=8" in script
-    assert 'PRIME_RL_NATIVE_VLLM_URLS="$INFER_URLS" WANDB_SHARED_LABEL=orchestrator' in script
+    assert 'readonly NATIVE_VLLM_URLS="$INFER_URLS"' in script
+    assert 'PRIME_RL_NATIVE_VLLM_URLS="$NATIVE_VLLM_URLS" WANDB_SHARED_LABEL=orchestrator' in script
     subprocess.run(["bash", "-n", str(script_path)], check=True)
     worker, shell_name, *arguments = shlex.split(script.split("srun --kill-on-bad-exit=1 bash -c ", 1)[1])
-    assert arguments == ["$EMA_ENDPOINT", "$EMA_SESSION", "$EMA_MASTER", "$EMA_OFFSET"]
+    assert arguments == ["$EMA_ENDPOINT", "$EMA_SESSION", "$EMA_MASTER", "$EMA_OFFSET", "$NATIVE_VLLM_URLS"]
     subprocess.run(["bash", "-n"], input=worker, text=True, check=True)
 
     # Run the generated worker shell with harmless local commands and no Slurm setup.
@@ -275,7 +352,7 @@ for SLURM_PROCID in "$@"; do
     body="$WORKER"
     if [ "$SLURM_PROCID" -eq 3 ]; then body="$TRAINER"; fi
     SLURM_PROCID="$SLURM_PROCID" CAPTURE="$OUTPUT_DIR/node-$SLURM_PROCID" \\
-        bash -c "$body" {shell_name} "$EMA_ENDPOINT" "$EMA_SESSION" "$EMA_MASTER" "$EMA_OFFSET" || exit $?
+        bash -c "$body" {shell_name} "$EMA_ENDPOINT" "$EMA_SESSION" "$EMA_MASTER" "$EMA_OFFSET" "$NATIVE_VLLM_URLS" || exit $?
 done
 """
 

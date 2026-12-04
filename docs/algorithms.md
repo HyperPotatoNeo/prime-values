@@ -255,8 +255,10 @@ as the policy. RL actions use the recorded sampling temperature for their model
 call. When any sampled call records a temperature, every sampled call must record
 one. Older traces without per-call temperatures use the recorded agent default if
 available, or the environment's configured temperature. The built-in vLLM
-launcher accounts for the engine's minimum positive temperature of 0.01 on its
-own sampling routes.
+launcher applies the engine's minimum positive temperature of 0.01 when it
+can identify its local listener or stock Slurm router. External and ambiguous
+routes use the recorded temperature. If a custom sampler clamps temperatures,
+record the effective value on each model call.
 
 All microbatches of an optimizer step use the preceding reference in
 evaluation mode. After each optimizer step and any scheduled publication, the

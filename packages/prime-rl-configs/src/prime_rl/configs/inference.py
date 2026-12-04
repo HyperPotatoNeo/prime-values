@@ -581,6 +581,23 @@ class InferenceConfig(BaseConfig):
             "kv_connector_extra_config": {"connectors": connectors},
         }
 
+    @property
+    def vllm_tcp_listener(self) -> tuple[str, str, int] | None:
+        """The effective scheme, host and port of a directly addressable vLLM API server."""
+        extra = self.vllm_extra
+        count = extra.get("api_server_count", self.api_server_count)
+        if extra.get("headless") or extra.get("uds") or type(count) is not int or count < 1:
+            return None
+        host = extra.get("host", self.server.host)
+        port = extra.get("port", self.server.port)
+        if (host is not None and not isinstance(host, str)) or type(port) is not int or not 1 <= port <= 65535:
+            return None
+        tls_key = bool(extra.get("ssl_keyfile"))
+        tls_cert = bool(extra.get("ssl_certfile"))
+        if tls_key != tls_cert or extra.get("root_path") not in (None, "", "/"):
+            return None
+        return ("https" if tls_key else "http", host or "0.0.0.0", port)
+
     def to_vllm(self) -> Namespace:
         """Convert InferenceConfig to vLLM-compatible Namespace."""
         namespace = Namespace()

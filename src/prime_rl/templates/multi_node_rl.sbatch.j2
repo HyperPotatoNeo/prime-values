@@ -153,6 +153,7 @@ done
 export INFER_URLS
 export ADMIN_URLS
 export ALL_ROUTER_ARGS
+readonly NATIVE_VLLM_URLS={% if native_vllm_router %}"$INFER_URLS"{% else %}""{% endif %}
 echo "INFER_HOSTS=${INFER_HOSTS[*]}"
 echo "INFER_URLS=${INFER_URLS}"
 echo "ADMIN_URLS=${ADMIN_URLS}"
@@ -258,6 +259,9 @@ srun --kill-on-bad-exit=1 bash -c '
     # wait/cleanup block at the end of this script surfaces background
     # process crashes (router, orchestrator) as task failures.
     set -o pipefail
+{% if num_infer_nodes > 0 %}
+    readonly NATIVE_VLLM_URLS="${{ '5' if num_ema_nodes else '1' }}"
+{% endif %}
 
     # Source environment
     cd $PROJECT_DIR
@@ -576,7 +580,7 @@ if [ "$SLURM_PROCID" -eq "$ORCH_PROCID" ]; then
 {%- endif %}
     {% if use_nccl_broadcast %}ORCHESTRATOR_ARGS="$ORCHESTRATOR_ARGS --weight_broadcast.host $MASTER_ADDR"
     {% endif %}(
-        PRIME_RL_NATIVE_VLLM_URLS="$INFER_URLS" WANDB_SHARED_LABEL=orchestrator uv run orchestrator $ORCHESTRATOR_ARGS \
+        PRIME_RL_NATIVE_VLLM_URLS="$NATIVE_VLLM_URLS" WANDB_SHARED_LABEL=orchestrator uv run orchestrator $ORCHESTRATOR_ARGS \
             2>&1 | tee $OUTPUT_DIR/logs/orchestrator.log
         COMPONENT_EXIT=$?
         if [ "$COMPONENT_EXIT" -eq 0 ]; then
@@ -631,4 +635,4 @@ for pid in $REMAINING_PIDS; do
     kill -TERM $pid 2>/dev/null || true
 done
 exit $EXIT_CODE
-'{% if num_ema_nodes %} bash "$EMA_ENDPOINT" "$EMA_SESSION" "$EMA_MASTER" "$EMA_OFFSET"{% endif %}
+'{% if num_ema_nodes or num_infer_nodes > 0 %} bash{% endif %}{% if num_ema_nodes %} "$EMA_ENDPOINT" "$EMA_SESSION" "$EMA_MASTER" "$EMA_OFFSET"{% endif %}{% if num_infer_nodes > 0 %} "$NATIVE_VLLM_URLS"{% endif %}

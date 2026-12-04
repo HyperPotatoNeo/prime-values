@@ -1,11 +1,13 @@
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
 import uuid
 from contextlib import suppress
+from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path
 from subprocess import Popen
 from threading import Event, Thread
@@ -51,6 +53,25 @@ INFERENCE_TOML = "inference.toml"
 VALUE_TOML = "value.toml"
 POLICY_RDZV_PORT = 29500
 EMA_RDZV_PORT = 29521
+VLLM_LISTENER_OVERRIDES = frozenset(
+    {"host", "port", "headless", "api_server_count", "uds", "ssl_keyfile", "ssl_certfile", "root_path"}
+)
+SLURM_ROUTER_WIRING = frozenset(
+    {
+        "ROUTER_PORT",
+        "BACKEND_PORT",
+        "PREFILL_PORT",
+        "DECODE_PORT",
+        "PORT",
+        "ALL_ROUTER_ARGS",
+        "REPLICA_IDX",
+        "REPLICA_BASE",
+        "RANK_IN_REPLICA",
+        "INFERENCE_DP_LOCAL",
+        "HOSTNAMES_STR",
+        "CONFIG_PATH",
+    }
+)
 
 
 def get_physical_gpu_ids() -> list[int | str]:
@@ -116,29 +137,89 @@ def _configured_ports(config: RLConfig) -> set[int]:
     return ports
 
 
+def _numeric_or_loopback_addresses(host: str) -> set[IPv4Address | IPv6Address]:
+    if "%" in host:
+        return set()
+    with suppress(ValueError):
+        return {ip_address(host)}
+    if host == "localhost":
+        with suppress(socket.gaierror):
+            addresses = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            return {ip_address(address[4][0]) for address in addresses}
+    return set()
+
+
 def _local_native_vllm_urls(config: RLConfig) -> str:
     client = config.orchestrator.model.client
     if config.inference is None or client.is_elastic:
         return ""
-    server = config.inference.server
-    host = (server.host or "").strip("[]").lower()
-    hosts = {host}
-    if host in ("", "0.0.0.0", "127.0.0.1", "localhost"):
-        hosts.update(("localhost", "127.0.0.1"))
-    if host in ("", "::", "::1", "localhost"):
-        hosts.update(("localhost", "::1"))
+    listener = config.inference.vllm_tcp_listener
+    if listener is None:
+        return ""
+    scheme, host, port = listener
+    host = host.lower()
+    # vLLM binds AF_INET for hostnames and AF_INET6 only for literal IPv6.
+    bindings = _numeric_or_loopback_addresses(host)
+    if host == "localhost":
+        bindings = {address for address in bindings if address.version == 4}
+    if len(bindings) != 1:
+        return ""
+    (binding,) = bindings
+    local_ips = {
+        ip_address(entry.address.split("%", 1)[0])
+        for entries in psutil.net_if_addrs().values()
+        for entry in entries
+        if entry.family in (socket.AF_INET, socket.AF_INET6)
+    }
+    if not (binding.is_unspecified or binding.is_loopback or binding in local_ips):
+        return ""
+
     native_urls = []
     for url in client.base_url:
         parsed = urlparse(url)
+        client_port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
         if (
-            parsed.scheme == "http"
-            and parsed.hostname in hosts
-            and parsed.port == server.port
+            parsed.scheme == scheme
+            and client_port == port
             and parsed.path.rstrip("/") in ("", "/v1")
-            and not (parsed.username or parsed.password or parsed.params or parsed.query or parsed.fragment)
+            and parsed.username is None
+            and parsed.password is None
+            and not (parsed.params or parsed.query or parsed.fragment)
         ):
-            native_urls.append(url)
+            addresses = _numeric_or_loopback_addresses(parsed.hostname or "")
+            if addresses and all(
+                not address.is_unspecified
+                and (
+                    address == binding
+                    or (
+                        binding.is_unspecified
+                        and address.version == binding.version
+                        and (address.is_loopback or address in local_ips)
+                    )
+                )
+                for address in addresses
+            ):
+                native_urls.append(url)
     return " ".join(native_urls)
+
+
+def _stock_slurm_vllm_router(config: RLConfig) -> bool:
+    inference = config.inference
+    if inference is None or config.orchestrator.model.client.is_elastic:
+        return False
+    if config.slurm is not None and config.slurm.pre_run_command:
+        return False
+    deployment = inference.deployment
+    if deployment.router.type != "vllm-router":
+        return False
+    overrides = [inference.vllm_extra]
+    env_vars = config.env_vars.keys() | inference.env_vars.keys()
+    if deployment.type == "disaggregated":
+        overrides.extend((deployment.prefill_vllm_overrides, deployment.decode_vllm_overrides))
+        env_vars |= deployment.prefill_env_vars.keys() | deployment.decode_env_vars.keys()
+    if env_vars & SLURM_ROUTER_WIRING:
+        return False
+    return not any(values.keys() & VLLM_LISTENER_OVERRIDES for values in overrides)
 
 
 def _cleanup_local_processes(processes: list[Popen], ema_process: Popen | None) -> None:
@@ -262,16 +343,17 @@ def rl_local(config: RLConfig):
         "WANDB_SHARED_RUN_ID": os.environ.get("WANDB_SHARED_RUN_ID", uuid.uuid4().hex),
     }
 
-    # Validate client port matches inference server port
+    # Preserve explicitly configured external clients while allowing the native port override.
     if config.inference is not None and not config.orchestrator.model.client.is_elastic:
         base_url = config.orchestrator.model.client.base_url[0]
         parsed = urlparse(base_url)
-        client_port = parsed.port
-        expected_port = config.inference.server.port
-        if client_port != expected_port:
+        client_port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+        listener = config.inference.vllm_tcp_listener
+        expected_port = listener[2] if listener is not None else config.inference.server.port
+        if client_port not in {config.inference.server.port, expected_port}:
             raise ValueError(
                 f"orchestrator.model.client.base_url port ({client_port}) does not match "
-                f"inference.server.port ({expected_port}). "
+                f"the vLLM server port ({expected_port}). "
                 f"Update the base_url to use port {expected_port} to match the inference server."
             )
 
@@ -696,6 +778,7 @@ def write_slurm_script(config: RLConfig, config_dir: Path, script_path: Path) ->
             num_decode_replicas=infer_deploy.num_decode_replicas,
             gpus_per_node=config.deployment.gpus_per_node,
             router=infer_deploy.router,
+            native_vllm_router=_stock_slurm_vllm_router(config),
             prefill_port=infer_deploy.prefill_port,
             decode_port=infer_deploy.decode_port,
             inference_tp=config.inference.parallel.tp,
@@ -729,6 +812,7 @@ def write_slurm_script(config: RLConfig, config_dir: Path, script_path: Path) ->
             num_infer_replicas=config.deployment.num_infer_replicas,
             gpus_per_node=config.deployment.gpus_per_node,
             router=config.inference.deployment.router if config.inference else VllmRouterConfig(),
+            native_vllm_router=_stock_slurm_vllm_router(config),
             infer_nodes_per_replica=config.deployment.infer_nodes_per_replica,
             backend_port=config.inference.deployment.backend_port if config.inference else 8100,
             inference_tp=config.inference.parallel.tp if config.inference else 1,
