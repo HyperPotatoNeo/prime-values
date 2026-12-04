@@ -286,3 +286,15 @@ done
     assert (tmp_path / "node-6").read_text().splitlines()[1] not in sessions
     timeout = run_ranks(6, MOCK_HANG="1")
     assert timeout.returncode == 1 and "EMA scorer timed out" in timeout.stderr
+
+
+@pytest.mark.parametrize("selector", [3, -1])
+def test_completed_ema_resume_is_rejected_before_cleanup(tmp_path, selector):
+    from prime_rl.utils.pathing import get_ckpt_dir
+
+    raw = request("single_node", 1, 1)
+    raw.update(output_dir=tmp_path, ckpt={"resume_step": selector}, max_steps=3)
+    config = RLConfig.model_validate(raw)
+    (get_ckpt_dir(tmp_path) / "step_3").mkdir(parents=True)
+    with pytest.raises(ValueError, match="Checkpoint step 3 already reaches max_steps=3"):
+        launcher.rl(config)

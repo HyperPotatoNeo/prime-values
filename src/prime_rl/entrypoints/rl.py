@@ -27,6 +27,7 @@ from prime_rl.utils.pathing import (
     get_ckpt_dir,
     get_log_dir,
     resolve_latest_ckpt_step,
+    validate_fixed_resume_target,
     validate_output_dir,
 )
 from prime_rl.utils.process import (
@@ -839,6 +840,7 @@ def rl(config: RLConfig):
             ckpt_base = ckpt_output_dir if ckpt_output_dir is not None else config.output_dir
             resume_step = resolve_latest_ckpt_step(get_ckpt_dir(ckpt_base))
 
+    validate_fixed_resume_target(resume_step, config.trainer.max_steps)
     if resume_step is not None:
         get_logger().info(f"Resuming from step {resume_step}, cleaning future rollouts and broadcasts")
         clean_future_steps(config.output_dir, resume_step)

@@ -77,6 +77,7 @@ from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.metrics_server import HealthServer, MetricsServer, RunStats
 from prime_rl.utils.monitor import setup_monitor
 from prime_rl.utils.config import cli
+from prime_rl.utils.pathing import validate_fixed_resume_target
 from prime_rl.utils.process import set_proc_title
 from prime_rl.utils.utils import clean_exit, resolve_latest_ckpt_step, to_col_format
 from ring_flash_attn import substitute_hf_flash_attn
@@ -157,6 +158,8 @@ def train(config: TrainerConfig):
         # Multi-run uses per-run checkpointing via MultiCheckpointManager
         ckpt_manager, weight_ckpt_manager = setup_multi_checkpoint_manager(config.output_dir)
         logger.info("Initialized multi-run checkpoint manager")
+
+    validate_fixed_resume_target(checkpoint_step, config.max_steps)
 
     # Initialize the model and tokenizer
     logger.info(f"Initializing model ({config.model})")
@@ -245,7 +248,7 @@ def train(config: TrainerConfig):
     progress = Progress()
     if checkpoint_step is not None:
         ckpt_manager.load(checkpoint_step, model, [optimizer], scheduler, progress)
-        if progress.step != checkpoint_step:
+        if type(progress.step) is not int or progress.step != checkpoint_step:
             raise ValueError(f"Trainer progress {progress.step} disagrees with checkpoint step {checkpoint_step}")
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1

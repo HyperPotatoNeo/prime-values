@@ -97,6 +97,12 @@ def get_stable_ckpt_steps(ckpt_dir: Path) -> list[int]:
     return [s for s in steps if (ckpt_dir / f"step_{s}" / "STABLE").exists()]
 
 
+def validate_fixed_resume_target(completed_step: int | None, max_steps: int | None) -> None:
+    """Fixed workers resume on the update following the saved step."""
+    if completed_step is not None and max_steps is not None and completed_step >= max_steps:
+        raise ValueError(f"Checkpoint step {completed_step} already reaches max_steps={max_steps}")
+
+
 def resolve_latest_ckpt_step(ckpt_dir: Path) -> int | None:
     """Gets the latest checkpoint step from the checkpoint directory. Returns None if no checkpoints are found."""
     steps = get_all_ckpt_steps(ckpt_dir)
