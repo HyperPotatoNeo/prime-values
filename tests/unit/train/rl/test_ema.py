@@ -257,7 +257,7 @@ def test_checkpoint_manager_restores_ema_and_rejects_missing_state(tmp_path):
 
     policy = nn.Linear(3, 2)
     optimizer = torch.optim.AdamW(policy.parameters(), lr=0.01)
-    scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.25)
     progress = Progress(step=3, total_tokens=27, total_samples=4)
     ema = EMAReference(copy.deepcopy(policy), policy, 0.95)
     policy(torch.ones(1, 3)).sum().backward()
@@ -282,6 +282,13 @@ def test_checkpoint_manager_restores_ema_and_rejects_missing_state(tmp_path):
     assert progress == Progress(step=3, total_tokens=27, total_samples=4)
     with pytest.raises(ValueError, match="reserved"):
         AppState(policy, [optimizer], scheduler, progress, {"model": ema}).state_dict()
+
+    fresh_optimizer = torch.optim.AdamW(policy.parameters(), lr=0.2)
+    fresh_scheduler = torch.optim.lr_scheduler.StepLR(fresh_optimizer, step_size=1, gamma=0.25)
+    skip = CheckpointManager(tmp_path, CheckpointConfig(skip_optimizer=True))
+    skip.additional_state["ema_reference"] = ema
+    skip.load_from_path(tmp_path / "with-ema", policy, [fresh_optimizer], fresh_scheduler, progress)
+    assert fresh_optimizer.param_groups[0]["lr"] == fresh_scheduler.get_last_lr()[0] == 0.0025
 
     manager.additional_state.clear()
     manager.save_to_path(tmp_path / "without-ema", policy, [optimizer], scheduler, progress)

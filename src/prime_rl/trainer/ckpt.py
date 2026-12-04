@@ -272,6 +272,10 @@ class CheckpointManager:
         )
         state_dict = {"app": app_state}
         dcp_load(state_dict=state_dict, checkpoint_id=path)
+        if self.skip_optimizer and scheduler is not None:
+            # The scheduler cursor is restored independently of the new optimizer.
+            for group, lr in zip(scheduler.optimizer.param_groups, scheduler.get_last_lr(), strict=True):
+                group["lr"] = lr
 
         # Load the dataloader
         if dataloader is not None:
