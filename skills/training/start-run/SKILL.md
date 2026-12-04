@@ -233,5 +233,6 @@ or assign an equally wide dedicated scorer using `deployment.num_ema_gpus`
 full-parameter text run, CP=1, EP=1, router replay off, and unquantized BF16
 publication. The reference updates after every optimizer step. Full trainer
 checkpoints can resume in either placement with the same decay. An external
-distillation teacher can score the same batch. See `docs/algorithms.md` for
+distillation teacher can score the same batch. For multi-turn RL, record the
+positive temperature and behavior log probabilities of each sampled call. See `docs/algorithms.md` for
 the objective, placement costs and resume behavior.

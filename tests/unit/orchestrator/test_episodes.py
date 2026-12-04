@@ -105,7 +105,7 @@ def test_text_episode_with_unused_media_token_types_preserves_training_tokens():
     trace.mm_token_type_id_map = {248056: 1, 248057: 2}
     episode = _episode(ok=True, traces=[trace])
     before = episode.model_dump_json()
-    rollout = from_episode(episode)
+    rollout = from_episode(vf.WireEpisode.model_validate_json(before))
     (sample,) = materialize_training_data(rollout).samples
     assert sample.token_ids == [1, 2, 3]
     assert sample.mask == [False, True, True]
@@ -123,7 +123,9 @@ def test_actual_media_remains_unsupported(media):
         trace.nodes[0].message = vf.UserMessage(
             content=[{"type": "image_url", "image_url": {"url": "https://example.test/image.png"}}]
         )
+    episode = _episode(ok=True, traces=[trace])
+    episode = vf.WireEpisode.model_validate_json(episode.model_dump_json())
     with pytest.raises(UnsupportedEpisodeError, match="multimodal training"):
-        from_episode(_episode(ok=True, traces=[trace]))
+        from_episode(episode)
     with pytest.raises(UnsupportedEpisodeError, match="multimodal training"):
-        materialize_training_data(trace)
+        materialize_training_data(episode.traces[0])
