@@ -32,7 +32,10 @@ def validate_training_trace(trace: vf.WireTrace) -> None:
         reject("semantic/compaction graphs do not yet have defined value-credit semantics")
     if any(not branch.trainable for branch in trace.branches):
         reject("untrainable physical branches require explicit credit handling")
-    if trace.mm_token_type_id_map:
+    # A text rollout can carry the renderer's image and video token map without using those tokens.
+    if trace.mm_token_type_id_map and any(
+        trace.mm_token_type_id_map.get(token, 0) for node in trace.nodes for token in node.token_ids
+    ):
         reject("multimodal training requires the native physical-media adapter")
     for node in trace.nodes:
         content = node.message.content

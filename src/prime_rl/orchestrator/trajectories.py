@@ -185,9 +185,8 @@ def materialize_training_data(
     `branch.sampled_mask` / `branch.logprobs`), so a sample carries it directly: `mask` marks
     the trainable (model-sampled) tokens, the context tokens between completions stay masked
     out. Errored rollouts are dropped upstream (`TrainSink.process_rollout`), so no error
-    handling happens here. A branch carrying images also gets `mm_kwargs` (the concatenated
-    pixel tensors) and `mm_token_type_ids` (the renderer's `mm_token_type_id_map` applied to
-    the branch tokens). Branches with no sampled tokens (e.g. an openai client carrying none)
+    handling happens here. Materialization supports text-only branches. A renderer can
+    advertise media token types on a text-only trace. Branches with no sampled tokens
     yield nothing.
     """
     from prime_rl.orchestrator.episodes import validate_training_trace
@@ -209,7 +208,7 @@ def materialize_training_data(
         mm_token_type_ids: list[int] | None = None
         # The native text producer has no image tensor sidecar. Refuse media
         # rather than silently materializing text-only samples from image tokens.
-        if trace.mm_token_type_id_map or any(branch.mm_token_type_ids or []):
+        if any(branch.mm_token_type_ids or []):
             raise ValueError("Multimodal training requires the native physical-media adapter")
         samples.append(
             TrainingSample(

@@ -98,3 +98,32 @@ def test_empty_episode_keeps_dispatch_identity_and_failure_provenance():
     assert rollout.task.data.idx == 17
     assert rollout.info["prime_rl_episode"]["id"] == "failed"
     assert not rollout.nodes and not rollout.samples
+
+
+def test_text_episode_with_unused_media_token_types_preserves_training_tokens():
+    trace = _trace()
+    trace.mm_token_type_id_map = {248056: 1, 248057: 2}
+    episode = _episode(ok=True, traces=[trace])
+    before = episode.model_dump_json()
+    rollout = from_episode(episode)
+    (sample,) = materialize_training_data(rollout).samples
+    assert sample.token_ids == [1, 2, 3]
+    assert sample.mask == [False, True, True]
+    assert sample.logprobs == [0.0, -0.2, -0.3]
+    assert sample.mm_token_type_ids is None
+    assert episode.model_dump_json() == before
+
+
+@pytest.mark.parametrize("media", ["physical_token", "message_part"])
+def test_actual_media_remains_unsupported(media):
+    trace = _trace()
+    if media == "physical_token":
+        trace.mm_token_type_id_map = {3: 1}
+    else:
+        trace.nodes[0].message = vf.UserMessage(
+            content=[{"type": "image_url", "image_url": {"url": "https://example.test/image.png"}}]
+        )
+    with pytest.raises(UnsupportedEpisodeError, match="multimodal training"):
+        from_episode(_episode(ok=True, traces=[trace]))
+    with pytest.raises(UnsupportedEpisodeError, match="multimodal training"):
+        materialize_training_data(trace)
