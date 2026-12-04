@@ -251,7 +251,14 @@ capped at `importance_cap` (default 2.0), or set to one by configuring the
 cap as `"None"`. The EMA penalty uses the uncapped ratio in either case.
 
 The reference scores the same text, positions, labels, and per-token temperatures
-as the policy. All microbatches of an optimizer step use the preceding reference in
+as the policy. RL actions use the recorded sampling temperature for their model
+call. When any sampled call records a temperature, every sampled call must record
+one. Older traces without per-call temperatures use the recorded agent default if
+available, or the environment's configured temperature. The built-in vLLM
+launcher accounts for the engine's minimum positive temperature of 0.01 on its
+own sampling routes.
+
+All microbatches of an optimizer step use the preceding reference in
 evaluation mode. After each optimizer step and any scheduled publication, the
 trainer updates `reference = decay * reference + (1 - decay) * policy`, including
 steps that skip publication. Policy parameters enter this calculation in serving

@@ -195,7 +195,8 @@ class TrainSink:
         level, so skip them here."""
         if rollout.has_error or not rollout.trainable:
             return
-        algorithm = self.train_envs.get(rollout.env_name).algorithm
+        env = self.train_envs.get(rollout.env_name)
+        algorithm = env.algorithm
         value_enabled = algorithm.value_evaluator is not None
         task_prompt = getattr(rollout.task.data, "value_function_prompt", None) if value_enabled else None
         if value_enabled and self._value_privileged_context == "group_leave_one_out" and task_prompt is not None:
@@ -210,7 +211,8 @@ class TrainSink:
             env_name=rollout.env_name,
             mm_token_type_ids_mapping=self.mm_token_type_ids_mapping,
             capture_sampled_masks=value_enabled,
-            capture_policy_versions=self.train_envs.get(rollout.env_name).sampler.samples_from_live_policy,
+            capture_policy_versions=env.sampler.samples_from_live_policy,
+            rl_temperature=env.sampling_args["temperature"] if algorithm.action_loss_type == "rl" else None,
         )
         samples = materialization.samples
         value_prefix = self._build_value_prefix(
@@ -312,12 +314,12 @@ class TrainSink:
         await env.algorithm.finalize_group(survivors)
         self._publish_value_rollouts(survivors)
 
-        # The env has a single sampling temperature; fan it out per token
-        # (context tokens are masked out, so their temperature is don't-care).
+        # Preserve the per-call temperatures already materialized for RL actions.
         temperature = env.sampling_args["temperature"]
         for r in survivors:
             for sample in r.samples:
-                sample.temperatures = [temperature] * len(sample.token_ids)
+                if not sample.temperatures:
+                    sample.temperatures = [temperature] * len(sample.token_ids)
 
         if self.pre_filters:
             apply_filters(self.pre_filters, survivors)

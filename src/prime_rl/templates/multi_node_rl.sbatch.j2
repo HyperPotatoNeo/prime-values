@@ -576,7 +576,7 @@ if [ "$SLURM_PROCID" -eq "$ORCH_PROCID" ]; then
 {%- endif %}
     {% if use_nccl_broadcast %}ORCHESTRATOR_ARGS="$ORCHESTRATOR_ARGS --weight_broadcast.host $MASTER_ADDR"
     {% endif %}(
-        WANDB_SHARED_LABEL=orchestrator uv run orchestrator $ORCHESTRATOR_ARGS \
+        PRIME_RL_NATIVE_VLLM_URLS="$INFER_URLS" WANDB_SHARED_LABEL=orchestrator uv run orchestrator $ORCHESTRATOR_ARGS \
             2>&1 | tee $OUTPUT_DIR/logs/orchestrator.log
         COMPONENT_EXIT=$?
         if [ "$COMPONENT_EXIT" -eq 0 ]; then

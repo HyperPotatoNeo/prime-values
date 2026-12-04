@@ -15,13 +15,15 @@ not an implicit text-only fallback.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import repeat
 
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.orchestrator.provenance import node_policy_versions
+from prime_rl.orchestrator.provenance import MIN_POSITIVE_TEMPERATURE_KEY, node_policy_versions
 from prime_rl.transport import TrainingSample
 from prime_rl.transport.provenance import encode_policy_versions
 from prime_rl.transport.types import EncodedTensor, RoutedExperts
@@ -171,6 +173,49 @@ def _true_runs(mask: list[bool]) -> Iterator[tuple[int, int]]:
         yield start, len(mask)
 
 
+def _rl_temperatures(trace: vf.Trace, configured_temperature: float) -> dict[int, float]:
+    from prime_rl.orchestrator.episodes import UnsupportedEpisodeError
+
+    def reject(reason: str) -> None:
+        raise UnsupportedEpisodeError(f"trace {trace.id!r}: {reason}")
+
+    floor = trace.info.get(MIN_POSITIVE_TEMPERATURE_KEY, 0.0)
+    if type(floor) not in (int, float) or not math.isfinite(floor) or floor < 0:
+        reject("invalid recorded sampling temperature floor")
+
+    sampled = {i: node for i, node in enumerate(trace.nodes) if any(node.mask)}
+    call_temperatures = {}
+    for call in trace.calls:
+        if call.node is None:
+            continue
+        if type(call.node) is not int or not 0 <= call.node < len(trace.nodes):
+            reject("model call points outside the physical trace")
+        if call.node not in sampled:
+            continue
+        if call.node in call_temperatures or call.error is not None:
+            reject(f"ambiguous sampled call for node {call.node}")
+        call_temperatures[call.node] = call.sampling.temperature if call.sampling is not None else None
+
+    has_call_temperatures = any(value is not None for value in call_temperatures.values())
+    agent_sampling = trace.agent.config.sampling
+    fallback = agent_sampling.temperature if agent_sampling is not None else None
+    if fallback is None:
+        fallback = configured_temperature
+    resolved = {}
+    for index, node in sampled.items():
+        if not node.sampled or len(node.mask) != len(node.token_ids):
+            reject(f"invalid sampled token mask for node {index}")
+        if len(node.logprobs) != sum(node.mask) or not all(map(math.isfinite, node.logprobs)):
+            reject(f"sampled tokens need finite behavior logprobs for node {index}")
+        temperature = call_temperatures.get(index) if has_call_temperatures else fallback
+        if temperature is None:
+            reject(f"missing recorded sampling temperature for node {index}")
+        if type(temperature) not in (int, float) or not math.isfinite(temperature) or temperature <= 0:
+            reject(f"sampled tokens need a positive temperature for node {index}")
+        resolved[id(node)] = max(temperature, floor)
+    return resolved
+
+
 def materialize_training_data(
     trace: vf.Trace,
     *,
@@ -178,6 +223,7 @@ def materialize_training_data(
     mm_token_type_ids_mapping: dict[int, int] | None = None,
     capture_sampled_masks: bool = False,
     capture_policy_versions: bool = False,
+    rl_temperature: float | None = None,
 ) -> TrainingMaterialization:
     """Convert a v1 `Trace` into `TrainingSample`s — one per branch.
 
@@ -188,10 +234,16 @@ def materialize_training_data(
     handling happens here. Materialization supports text-only branches. A renderer can
     advertise media token types on a text-only trace. Branches with no sampled tokens
     yield nothing.
+
+    When `rl_temperature` is provided, use recorded call temperatures at sampled
+    positions. The legacy fallback applies only to traces without any recorded
+    per-call temperatures.
     """
     from prime_rl.orchestrator.episodes import validate_training_trace
 
     validate_training_trace(trace)
+    rl_temperatures = _rl_temperatures(trace, rl_temperature) if rl_temperature is not None else None
+    unit_temperature = rl_temperatures is not None and all(value == 1.0 for value in rl_temperatures.values())
     samples: list[TrainingSample] = []
     sampled_masks: list[tuple[bool, ...]] = []
     sample_branch_indices: list[int] = []
@@ -210,6 +262,16 @@ def materialize_training_data(
         # rather than silently materializing text-only samples from image tokens.
         if any(branch.mm_token_type_ids or []):
             raise ValueError("Multimodal training requires the native physical-media adapter")
+        temperatures = []
+        if unit_temperature:
+            temperatures = [1.0] * len(mask)
+        elif rl_temperatures is not None:
+            for node in branch.nodes:
+                temperature = rl_temperatures.get(id(node), 1.0)
+                if temperature == 1.0 or all(node.mask):
+                    temperatures.extend(repeat(temperature, len(node.mask)))
+                else:
+                    temperatures.extend(temperature if sampled else 1.0 for sampled in node.mask)
         samples.append(
             TrainingSample(
                 token_ids=token_ids,
@@ -220,7 +282,7 @@ def materialize_training_data(
                 ),
                 mask=mask,
                 logprobs=branch.logprobs,
-                temperatures=[],  # filled by TrainSink.process_group
+                temperatures=temperatures,
                 env_name=env_name,
                 mm_kwargs=mm_kwargs,
                 mm_token_type_ids=mm_token_type_ids,

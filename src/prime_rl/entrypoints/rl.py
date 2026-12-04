@@ -19,6 +19,7 @@ from prime_rl.configs.algorithm import FrozenModelConfig
 from prime_rl.configs.inference import VllmRouterConfig
 from prime_rl.configs.rl import VALUE_TRAIN_RDZV_PORT, RLConfig
 from prime_rl.entrypoints.inference import vllm_overrides_fragment
+from prime_rl.orchestrator.provenance import NATIVE_VLLM_URLS_ENV
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import (
@@ -113,6 +114,31 @@ def _configured_ports(config: RLConfig) -> set[int]:
         ports.update((value.transport.port, value.weight_broadcast.port, value.weight_broadcast.control_port))
         ports.update(port for url in value.evaluator.base_url if (port := urlparse(url).port) is not None)
     return ports
+
+
+def _local_native_vllm_urls(config: RLConfig) -> str:
+    client = config.orchestrator.model.client
+    if config.inference is None or client.is_elastic:
+        return ""
+    server = config.inference.server
+    host = (server.host or "").strip("[]").lower()
+    hosts = {host}
+    if host in ("", "0.0.0.0", "127.0.0.1", "localhost"):
+        hosts.update(("localhost", "127.0.0.1"))
+    if host in ("", "::", "::1", "localhost"):
+        hosts.update(("localhost", "::1"))
+    native_urls = []
+    for url in client.base_url:
+        parsed = urlparse(url)
+        if (
+            parsed.scheme == "http"
+            and parsed.hostname in hosts
+            and parsed.port == server.port
+            and parsed.path.rstrip("/") in ("", "/v1")
+            and not (parsed.username or parsed.password or parsed.params or parsed.query or parsed.fragment)
+        ):
+            native_urls.append(url)
+    return " ".join(native_urls)
 
 
 def _cleanup_local_processes(processes: list[Popen], ema_process: Popen | None) -> None:
@@ -444,6 +470,7 @@ def rl_local(config: RLConfig):
                     **config.env_vars,
                     **config.orchestrator.env_vars,
                     **wandb_shared_env,
+                    NATIVE_VLLM_URLS_ENV: _local_native_vllm_urls(config),
                     "WANDB_SHARED_LABEL": "orchestrator",
                 },
             )

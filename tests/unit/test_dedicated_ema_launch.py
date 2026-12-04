@@ -96,6 +96,25 @@ def test_local_ema_rejects_inconsistent_gpu_ordinal_order(tmp_path, monkeypatch)
         launcher.rl_local(RLConfig.model_validate(raw))
 
 
+def test_local_vllm_route_marker_only_covers_its_launch_address():
+    raw = request("single_node", 1, 1)
+    raw["orchestrator"] = {
+        "model": {
+            "client": {
+                "base_url": [
+                    "http://localhost:8000/v1",
+                    "http://remote.example:8000/v1",
+                    "http://localhost:8000/custom",
+                    "http://localhost:8001/v1",
+                ]
+            }
+        }
+    }
+    config = RLConfig.model_validate(raw)
+    assert launcher._local_native_vllm_urls(config) == "http://localhost:8000/v1"
+    assert launcher._local_native_vllm_urls(config.model_copy(update={"inference": None})) == ""
+
+
 @pytest.mark.parametrize(("outcome", "use_uuid"), [("drain", True), ("crash", False), ("timeout", False)])
 def test_local_ema_role_lifecycle(tmp_path, monkeypatch, outcome, use_uuid):
     raw = request("single_node", 2, 2)
@@ -159,6 +178,7 @@ def test_local_ema_role_lifecycle(tmp_path, monkeypatch, outcome, use_uuid):
         assert trainer_env[name] == worker_env[name]
         assert name not in children["value-trainer"][2]
     assert trainer_env["PRIME_RL_EMA_ENDPOINT"] == "127.0.0.1:40103"
+    assert children["orchestrator"][2]["PRIME_RL_NATIVE_VLLM_URLS"] == "http://localhost:8000/v1"
     assert "--rdzv-endpoint=localhost:40102" in children["value-trainer"][1]
     assert "--rdzv-endpoint=localhost:40104" in trainer_cmd
     assert "--rdzv-endpoint=localhost:40105" in worker_cmd
@@ -205,6 +225,7 @@ def test_slurm_dedicated_ema_route_and_completion(tmp_path):
     launcher.write_slurm_script(RLConfig.model_validate(raw), tmp_path, script_path)
     script = script_path.read_text()
     assert "#SBATCH --nodes=8" in script
+    assert 'PRIME_RL_NATIVE_VLLM_URLS="$INFER_URLS" WANDB_SHARED_LABEL=orchestrator' in script
     subprocess.run(["bash", "-n", str(script_path)], check=True)
     worker, shell_name, *arguments = shlex.split(script.split("srun --kill-on-bad-exit=1 bash -c ", 1)[1])
     assert arguments == ["$EMA_ENDPOINT", "$EMA_SESSION", "$EMA_MASTER", "$EMA_OFFSET"]
