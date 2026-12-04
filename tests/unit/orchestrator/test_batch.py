@@ -81,6 +81,42 @@ def make_flops_config():
     )
 
 
+@pytest.mark.parametrize("workers", [2, 4])
+@pytest.mark.parametrize(
+    ("implementation", "requires_single_sequence", "pack"),
+    [
+        ("sdpa", False, False),
+        ("eager", False, False),
+        ("flash_attention_2", True, False),
+        ("flash_attention_2", False, True),
+    ],
+)
+def test_packing_preserves_causal_example_boundaries(workers, implementation, requires_single_sequence, pack):
+    from prime_rl.utils.sequence import model_supports_sequence_packing
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(_attn_implementation=implementation), requires_single_sequence=requires_single_sequence
+    )
+    batches = _flatten_batches(
+        prepare_batch(
+            [make_sized_training_example(4, name) for name in ("a", "b", "c", "d")],
+            seq_len=8,
+            num_train_workers=workers,
+            idxs=[0] * 4,
+            num_loras=1,
+            bin_cost=build_bin_cost(None),
+            pack_sequences=model_supports_sequence_packing(model),
+        )
+    )
+    assert sorted(name for batch in batches for name, active in zip(batch.env_names, batch.loss_mask) if active) == [
+        "a",
+        "b",
+        "c",
+        "d",
+    ]
+    assert [len(batch.sequence_lengths) for batch in batches] == ([2, 2] if pack and workers == 2 else [1] * 4)
+
+
 def test_training_sample_requires_env_name():
     with pytest.raises(TypeError, match="env_name"):
         TrainingSample(

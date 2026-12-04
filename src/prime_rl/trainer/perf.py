@@ -37,6 +37,7 @@ class PerfCounter:
             self.gpu_peak_flops = self._get_peak_flops(torch.cuda.get_device_name(torch.device("cuda")))
         else:
             self.gpu_peak_flops = 0
+        self.reference_seq_len = seq_len
         self.num_flop_per_token = self._get_num_flop_per_token(model.config, seq_len=seq_len)
 
     def count_tokens(self, tokens: int) -> None:
@@ -62,8 +63,15 @@ class PerfCounter:
         """Single-step throughput from a caller-provided duration."""
         return tokens / fwd_bwd_time
 
-    def get_step_mfu(self, tokens: int, fwd_bwd_time: float) -> float:
-        return self._mfu_from_tps(self.get_step_tokens_per_second(tokens, fwd_bwd_time))
+    def get_step_mfu(self, tokens: int, fwd_bwd_time: float, *, attention_token_pairs: int | None = None) -> float:
+        if attention_token_pairs is None:
+            return self._mfu_from_tps(self.get_step_tokens_per_second(tokens, fwd_bwd_time))
+        # The ordinary model estimate assumes all tokens belong to reference_seq_len
+        # sequences. Replace only its quadratic attention term with the packed lengths.
+        flops = self.num_flop_per_token * tokens + self.attention_flops_per_pair * (
+            attention_token_pairs - self.reference_seq_len * tokens
+        )
+        return 100 * flops / fwd_bwd_time / self.gpu_peak_flops / self._world.world_size
 
     def _mfu_from_tps(self, tokens_per_second: float) -> float:
         return 100 * self.num_flop_per_token * tokens_per_second / self.gpu_peak_flops / self._world.world_size
@@ -185,7 +193,8 @@ class PerfCounter:
         #    but recomputation should not be counted in calculating MFU           (+0)
         # 3. each matmul performs 1 multiplication and 1 addition                 (*2)
         # 4. we follow the convention and do not account for sparsity in causal attention
-        attention_flops = 12 * l * h * q * t
+        self.attention_flops_per_pair = 12 * l * h * q
+        attention_flops = self.attention_flops_per_pair * t
 
         if has_lora_layers(self.model):
             # LoRA case:

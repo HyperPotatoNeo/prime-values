@@ -1,7 +1,7 @@
 import pickle
 import time
 from pathlib import Path
-from typing import Callable, Generator, cast
+from typing import Callable, Generator
 
 import torch
 import torch.nn as nn
@@ -15,6 +15,7 @@ from prime_rl.trainer.conversion_utils import get_max_layer_num
 from prime_rl.trainer.models import PreTrainedModelPrimeRL
 from prime_rl.trainer.rl.broadcast.base import WeightBroadcast
 from prime_rl.trainer.runs import get_multi_run_manager
+from prime_rl.trainer.serving_weights import canonical_state_dict, gather_weight
 from prime_rl.trainer.utils import get_world
 from prime_rl.utils.client import NCCL_READY_MARKER
 from prime_rl.utils.logger import get_logger
@@ -108,6 +109,14 @@ def preprocess_layer_quantized(
     return model.convert_layer_to_vllm_kernel(layer_state_dict, layer_idx, quantize_fp8=True)
 
 
+def resolve_dtensors(
+    model: nn.Module, state_dict: dict[str, Tensor], dtype: torch.dtype, quantize_in_weight_transfer: bool = False
+) -> dict[str, Tensor]:
+    for name, value in state_dict.items():
+        state_dict[name] = gather_weight(model, name, value, dtype, for_serving=not quantize_in_weight_transfer)
+    return state_dict
+
+
 class NCCLWeightBroadcastSender:
     def __init__(
         self,
@@ -139,7 +148,7 @@ class NCCLWeightBroadcastSender:
     @torch.no_grad()
     def broadcast_weights(self, model: nn.Module, step: int) -> None:
         """Broadcast the state dict of a model into the inference pool using NCCL."""
-        state_dict = model.state_dict()
+        state_dict = canonical_state_dict(model)
         layer_prefix = get_layer_prefix(model.config)
         num_layers = get_max_layer_num(state_dict, layer_prefix)
         num_state_dict_to_send = num_layers + 1  # we send all layer plus the remaining weights
@@ -155,16 +164,10 @@ class NCCLWeightBroadcastSender:
             preprocess_fn = preprocess_layer_checkpoint
 
         for layer_id, layer_state_dict in filter_state_dict_by_layers(state_dict, num_layers, layer_prefix):
-            layer_state_dict = self._resolve_dtensors(layer_state_dict)
+            layer_state_dict = resolve_dtensors(model, layer_state_dict, self.dtype, self.quantize_in_weight_transfer)
             layer_state_dict = preprocess_fn(model, layer_state_dict, layer_id)
             if self.world.is_master:
                 broadcast_state_dict(layer_state_dict, self.communicator)
-
-    def _resolve_dtensors(self, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-        for key, value in list(state_dict.items()):
-            if isinstance(value, DTensor):
-                state_dict[key] = cast(DTensor, value.to(self.dtype)).full_tensor()
-        return state_dict
 
 
 class NCCLWeightBroadcast(WeightBroadcast):

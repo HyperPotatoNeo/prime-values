@@ -42,7 +42,7 @@ class FileSystemWeightBroadcast(WeightBroadcast):
         adapter_only = self.lora_config is not None
 
         if not adapter_only:
-            state_dict = gather_weights_on_master(model, is_master=self.world.is_master)
+            state_dict = gather_weights_on_master(model, is_master=self.world.is_master, for_serving=True)
             if isinstance(model, PreTrainedModelPrimeRL) and model.is_prime_state_dict(state_dict):
                 model.convert_to_hf(state_dict)
             else:

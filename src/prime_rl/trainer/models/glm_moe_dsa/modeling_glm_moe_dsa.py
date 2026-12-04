@@ -138,6 +138,12 @@ class GlmMoeDsaPreTrainedModel(PreTrainedModelPrimeRL):
         super()._init_weights(module)
 
     @classmethod
+    def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
+        # Upstream's router selection bias is this fork's `mlp.expert_bias`, served as
+        # `mlp.gate.e_score_correction_bias` (F32 in the GLM-4.5-Air checkpoint).
+        return name.endswith("mlp.expert_bias")
+
+    @classmethod
     def is_hf_state_dict(cls, state_dict: dict[str, Tensor]) -> bool:
         return any("mlp.experts.1.up_proj" in name or "mlp.experts.gate_up_proj" in name for name in state_dict.keys())
 

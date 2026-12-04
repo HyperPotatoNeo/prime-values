@@ -1,6 +1,7 @@
 """Token-count normalization shared by the policy trainer and numerical probes."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -26,6 +27,29 @@ def global_loss_scales(
     device: torch.device | str,
     group: dist.ProcessGroup | None = None,
 ) -> tuple[int, int, int]:
-    counts = torch.tensor(count_loss_tokens(micro_batches), dtype=torch.int64, device=device)
-    dist.all_reduce(counts, op=dist.ReduceOp.SUM, group=group)
-    return tuple(max(count, 1) for count in counts.tolist())
+    rl, ce, ref = _reduce_counts(count_loss_tokens(micro_batches), device, group)
+    return max(rl, 1), max(ce, 1), max(ref, 1)
+
+
+def _reduce_counts(counts: tuple[int, ...], device: torch.device | str, group: dist.ProcessGroup | None) -> list[int]:
+    result = torch.tensor(counts, dtype=torch.int64, device=device)
+    dist.all_reduce(result, op=dist.ReduceOp.SUM, group=group)
+    return result.tolist()
+
+
+def global_policy_batch_counts(
+    micro_batches: Sequence[Mapping[str, Any]],
+    *,
+    device: torch.device | str,
+    group: dist.ProcessGroup | None,
+    cp_size: int,
+) -> tuple[tuple[int, int, int], int, int]:
+    """Return objective scales and physical work, sharing the existing count reduction.
+
+    Each CP process holds full pre-shard lengths. Count that physical work once per
+    DP worker; preserve the original replicated CP normalization for the objective.
+    """
+    tokens = sum(batch["loss_mask"].numel() for batch in micro_batches)
+    token_pairs = sum(length * length for batch in micro_batches for length in batch["sequence_lengths"])
+    rl, ce, ref, slots, pairs = _reduce_counts((*count_loss_tokens(micro_batches), tokens, token_pairs), device, group)
+    return (max(rl, 1), max(ce, 1), max(ref, 1)), slots // cp_size, pairs // cp_size

@@ -58,7 +58,10 @@ class AppState(Stateful):
         scheduler: LRScheduler | None,
         progress: Progress | None,
         additional_state: dict[str, Stateful] | None = None,
+        *,
+        loading: bool = False,
     ):
+        self.loading = loading
         self.model = model
         self.optimizers = optimizers
         self.scheduler = scheduler
@@ -92,7 +95,8 @@ class AppState(Stateful):
         for name, state in self.additional_state.items():
             if name in {"model", "optimizers", "scheduler", "progress"}:
                 raise ValueError(f"Checkpoint state name is reserved: {name}")
-            state_dict[name] = state.state_dict()
+            template = getattr(state, "checkpoint_load_template", None)
+            state_dict[name] = template() if self.loading and template is not None else state.state_dict()
         if self.scheduler is not None:
             scheduler_state_dict = self.scheduler.state_dict()
             state_dict["scheduler"] = scheduler_state_dict
@@ -259,10 +263,19 @@ class CheckpointManager:
 
         # Load sharded state
         app_state = AppState(
-            model, optimizers if not self.skip_optimizer else [], scheduler, progress, self.additional_state
+            model,
+            optimizers if not self.skip_optimizer else [],
+            scheduler,
+            progress,
+            self.additional_state,
+            loading=True,
         )
         state_dict = {"app": app_state}
         dcp_load(state_dict=state_dict, checkpoint_id=path)
+        if self.skip_optimizer and scheduler is not None:
+            # The scheduler cursor is restored independently of the new optimizer.
+            for group, lr in zip(scheduler.optimizer.param_groups, scheduler.get_last_lr(), strict=True):
+                group["lr"] = lr
 
         # Load the dataloader
         if dataloader is not None:

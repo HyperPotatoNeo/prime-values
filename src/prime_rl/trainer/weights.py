@@ -6,15 +6,13 @@ import tempfile
 import warnings
 from collections.abc import Callable
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 import torch
 from huggingface_hub import split_torch_state_dict_into_shards
 from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
 from torch import Tensor, nn
-from torch.distributed.checkpoint.state_dict import _get_fqns as get_fqns
-from torch.distributed.tensor import DTensor
 from transformers.utils import (
     ADAPTER_SAFE_WEIGHTS_NAME,
     ADAPTER_WEIGHTS_NAME,
@@ -24,9 +22,7 @@ from transformers.utils import (
     WEIGHTS_NAME,
 )
 
-from prime_rl.trainer.lora import (
-    clean_lora_state_dict,
-)
+from prime_rl.trainer.serving_weights import canonical_state_dict, gather_weight
 from prime_rl.utils.logger import get_logger
 
 
@@ -184,7 +180,7 @@ def ensure_converted_weights(
 
 
 def gather_weights_on_master(
-    model: nn.Module, is_master: bool, dtype: torch.dtype = torch.bfloat16
+    model: nn.Module, is_master: bool, dtype: torch.dtype | None = torch.bfloat16, *, for_serving: bool = False
 ) -> dict[str, Tensor]:
     """Gather distributed weights on CPU on master rank."""
     with warnings.catch_warnings():
@@ -192,21 +188,18 @@ def gather_weights_on_master(
         warnings.filterwarnings("ignore", category=UserWarning, module="torch.distributed.*")
 
         cpu_state = {}
-        for key, value in model.state_dict().items():
-            if isinstance(value, DTensor):
-                # only gather after the downcast to dtype as it will be faster
-                value = cast(DTensor, value.to(dtype)).full_tensor()
+        for key, value in canonical_state_dict(model).items():
+            value = gather_weight(model, key, value, dtype, for_serving=for_serving)
 
             if is_master:
-                key = get_fqns(model, key)
-                assert len(key) == 1
-                key = next(iter(key))
                 # TODO(Sami) Blocking to avoid race condition, should make non-blocking long-term tho
                 cpu_state[key] = value.to("cpu", non_blocking=False)
         torch.distributed.barrier()
 
     # Always clean up the state dict for HF compatibility
     if any(".base_layer." in key or "lora_A" in key or "lora_B" in key for key in cpu_state.keys()):
+        from prime_rl.trainer.lora import clean_lora_state_dict
+
         cpu_state = clean_lora_state_dict(cpu_state)
 
     return cpu_state

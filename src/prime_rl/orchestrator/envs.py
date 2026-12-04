@@ -20,11 +20,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Generic, TypeVar
 
 import verifiers.v1 as vf
+from verifiers.v1.configs.client import TrainClientConfig
 from verifiers.v1.serve import EnvClient
 
 from prime_rl.configs.orchestrator import EnvConfig, EvalEnvConfig, TrainEnvConfig
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
 from prime_rl.orchestrator.episodes import from_episode
+from prime_rl.orchestrator.provenance import (
+    MIN_POSITIVE_TEMPERATURE_KEY,
+    NATIVE_VLLM_MIN_POSITIVE_TEMPERATURE,
+    NATIVE_VLLM_URLS_ENV,
+)
 from prime_rl.orchestrator.sampler import Sampler
 from prime_rl.orchestrator.types import Rollout
 from prime_rl.utils.logger import get_logger
@@ -234,11 +240,25 @@ class Env:
         task_data: dict | None = None,
     ) -> Rollout:
         """Project a canonical single-trace episode onto the rollout consumer boundary."""
-        return from_episode(
+        rollout = from_episode(
             await self.run_episode(client, task_idx, model_name, cache_salt, task_data=task_data),
             task_idx=task_idx,
             training_projection=self.config.training_projection if isinstance(self.config, TrainEnvConfig) else None,
         )
+        if isinstance(self, TrainEnv):
+            # Only the launcher can attest that a route uses our native vLLM sampler.
+            rollout.info.pop(MIN_POSITIVE_TEMPERATURE_KEY, None)
+            actual_client = rollout.agent.config.client
+            native_urls = {url.rstrip("/") for url in os.environ.get(NATIVE_VLLM_URLS_ENV, "").split()}
+            if (
+                self.sampler.samples_from_live_policy
+                and type(client) is TrainClientConfig
+                and type(actual_client) is TrainClientConfig
+                and actual_client.base_url.rstrip("/") == client.base_url.rstrip("/")
+                and client.base_url.rstrip("/") in native_urls
+            ):
+                rollout.info[MIN_POSITIVE_TEMPERATURE_KEY] = NATIVE_VLLM_MIN_POSITIVE_TEMPERATURE
+        return rollout
 
     async def run_group(
         self,

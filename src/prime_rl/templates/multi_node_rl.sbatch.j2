@@ -1,7 +1,7 @@
 #!/bin/bash
 
 #SBATCH --job-name={{ job_name }}
-#SBATCH --nodes={{ num_train_nodes + num_infer_nodes + num_value_train_nodes + num_value_eval_nodes }}
+#SBATCH --nodes={{ num_train_nodes + num_infer_nodes + num_value_train_nodes + num_value_eval_nodes + (num_ema_nodes | default(0)) }}
 #SBATCH --ntasks-per-node=1
 #SBATCH --gres=gpu:{{ gpus_per_node }}
 {% if partition -%}
@@ -153,6 +153,7 @@ done
 export INFER_URLS
 export ADMIN_URLS
 export ALL_ROUTER_ARGS
+readonly NATIVE_VLLM_URLS={% if native_vllm_router %}"$INFER_URLS"{% else %}""{% endif %}
 echo "INFER_HOSTS=${INFER_HOSTS[*]}"
 echo "INFER_URLS=${INFER_URLS}"
 echo "ADMIN_URLS=${ADMIN_URLS}"
@@ -242,6 +243,14 @@ srun bash -s <<'CLEANUP_SH'
 CLEANUP_SH
 
 # Run RL
+{% if num_ema_nodes -%}
+EMA_OFFSET=$((VALUE_EVAL_OFFSET + NUM_VALUE_EVAL_NODES))
+EMA_MASTER="${HOSTNAMES[$EMA_OFFSET]}"
+EMA_SESSION=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+EMA_ENDPOINT="${TRAIN_HOSTS[0]}:{{ ema_transfer_port }}"
+mkdir -p "$OUTPUT_DIR/logs/ema"
+ln -sfn ema/node_0.log "$OUTPUT_DIR/logs/ema.log"
+{%- endif %}
 # --kill-on-bad-exit=1 propagates a non-zero exit on any node to all other
 # tasks so a crashed component terminates the SLURM job instead of leaving the
 # surviving ranks holding nodes.
@@ -250,6 +259,9 @@ srun --kill-on-bad-exit=1 bash -c '
     # wait/cleanup block at the end of this script surfaces background
     # process crashes (router, orchestrator) as task failures.
     set -o pipefail
+{% if num_infer_nodes > 0 %}
+    readonly NATIVE_VLLM_URLS="${{ '5' if num_ema_nodes else '1' }}"
+{% endif %}
 
     # Source environment
     cd $PROJECT_DIR
@@ -266,6 +278,41 @@ srun --kill-on-bad-exit=1 bash -c '
         [ -n "$IB_HCA" ] && export NCCL_IB_HCA=$IB_HCA
     fi
 
+{% if num_ema_nodes -%}
+    # EMA nodes have one supervised role and never enter the policy/value completion path.
+    if [ "$SLURM_PROCID" -ge "$4" ]; then
+        EMA_NODE_RANK=$((SLURM_PROCID - $4))
+{%- for key, value in trainer_env_vars.items() %}
+        export {{ key }}="{{ value }}"
+{%- endfor %}
+        PRIME_RL_EMA_ENDPOINT="$1" PRIME_RL_EMA_SESSION="$2" WANDB_SHARED_LABEL=ema uv run torchrun \
+            --role=ema \
+            --nnodes={{ num_ema_nodes }} \
+            --nproc-per-node=$GPUS_PER_NODE \
+            --node-rank=$EMA_NODE_RANK \
+            --rdzv-endpoint="$3:{{ ema_rdzv_port }}" \
+            --rdzv-id="ema_$2" \
+            --log-dir="$OUTPUT_DIR/logs/ema/torchrun" \
+            --tee=3 --redirects=3 --local-ranks-filter={{ ranks_filter }} \
+            -m prime_rl.trainer.rl.ema_worker @ "$CONFIG_DIR/trainer.toml" \
+            >> "$OUTPUT_DIR/logs/ema/node_${EMA_NODE_RANK}.log" 2>&1 &
+        EMA_PID=$!
+        EMA_CLOSE_DEADLINE=
+        while kill -0 "$EMA_PID" 2>/dev/null; do
+            if [ -f "$TRAINER_DONE_FILE" ] && [ -z "$EMA_CLOSE_DEADLINE" ]; then
+                EMA_CLOSE_DEADLINE=$((SECONDS + {{ ema_close_timeout }}))
+            fi
+            if [ -n "$EMA_CLOSE_DEADLINE" ] && [ "$SECONDS" -ge "$EMA_CLOSE_DEADLINE" ]; then
+                echo "EMA scorer timed out after trainer shutdown" >&2
+                kill -TERM "$EMA_PID" 2>/dev/null || true
+                exit 1
+            fi
+            sleep 1
+        done
+        wait "$EMA_PID"
+        exit $?
+    fi
+{% endif %}
 {% if num_infer_nodes > 0 -%}
 
 if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
@@ -442,7 +489,7 @@ if [ "$SLURM_PROCID" -lt "$VALUE_TRAIN_OFFSET" ]; then
     echo $HOSTNAMES_STR | tee $OUTPUT_DIR/logs/trainer/node_${TRAIN_NODE_RANK}.log
 
     (
-        WANDB_SHARED_LABEL=trainer uv run torchrun \
+        {% if num_ema_nodes %}PRIME_RL_EMA_ENDPOINT="$1" PRIME_RL_EMA_SESSION="$2" {% endif %}WANDB_SHARED_LABEL=trainer uv run torchrun \
             --role=trainer \
             --nnodes=$NUM_TRAIN_NODES \
             --nproc-per-node=$GPUS_PER_NODE \
@@ -533,7 +580,7 @@ if [ "$SLURM_PROCID" -eq "$ORCH_PROCID" ]; then
 {%- endif %}
     {% if use_nccl_broadcast %}ORCHESTRATOR_ARGS="$ORCHESTRATOR_ARGS --weight_broadcast.host $MASTER_ADDR"
     {% endif %}(
-        WANDB_SHARED_LABEL=orchestrator uv run orchestrator $ORCHESTRATOR_ARGS \
+        PRIME_RL_NATIVE_VLLM_URLS="$NATIVE_VLLM_URLS" WANDB_SHARED_LABEL=orchestrator uv run orchestrator $ORCHESTRATOR_ARGS \
             2>&1 | tee $OUTPUT_DIR/logs/orchestrator.log
         COMPONENT_EXIT=$?
         if [ "$COMPONENT_EXIT" -eq 0 ]; then
@@ -588,4 +635,4 @@ for pid in $REMAINING_PIDS; do
     kill -TERM $pid 2>/dev/null || true
 done
 exit $EXIT_CODE
-'
+'{% if num_ema_nodes or num_infer_nodes > 0 %} bash{% endif %}{% if num_ema_nodes %} "$EMA_ENDPOINT" "$EMA_SESSION" "$EMA_MASTER" "$EMA_OFFSET"{% endif %}{% if num_infer_nodes > 0 %} "$NATIVE_VLLM_URLS"{% endif %}

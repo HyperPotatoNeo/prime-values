@@ -53,7 +53,7 @@ from prime_rl.trainer.weights import (
 )
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.sequence import PackedSequenceMetadata, get_cu_seqlens_from_position_ids
+from prime_rl.utils.sequence import VARLEN_ATTENTION, PackedSequenceMetadata, get_cu_seqlens_from_position_ids
 from prime_rl.utils.utils import format_time
 from prime_rl.utils.vlm import get_language_model, get_vision_encoder, is_vlm_architecture
 
@@ -160,13 +160,14 @@ def _patch_qwen3_5_linear_attn_varlen():
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
-        if self.causal_conv1d_fn is not None:
+        conv_fn = getattr(self, "causal_conv1d_fn", None)
+        if conv_fn is not None:
             seg_lens = cu_seqlens[1:] - cu_seqlens[:-1]
             seq_idx = torch.repeat_interleave(
                 torch.arange(seg_lens.numel(), dtype=torch.int32, device=hidden_states.device),
                 seg_lens,
             ).unsqueeze(0)
-            mixed_qkv = self.causal_conv1d_fn(
+            mixed_qkv = conv_fn(
                 x=mixed_qkv,
                 weight=self.conv1d.weight.squeeze(1),
                 bias=self.conv1d.bias,
@@ -196,7 +197,9 @@ def _patch_qwen3_5_linear_attn_varlen():
             query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
             key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
 
-        core_attn_out, _ = self.chunk_gated_delta_rule(
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+        core_attn_out, _ = chunk_gated_delta_rule(
             query,
             key,
             value,
@@ -231,7 +234,7 @@ def _patch_qwen3_5_linear_attn_varlen():
     ):
         if position_ids is not None and position_ids.ndim == 3:
             position_ids = position_ids[0]
-        if self.layer_type != "linear_attention":
+        if getattr(self, "block_type", getattr(self, "layer_type", None)) != "linear_attention":
             return _dec_orig(
                 self,
                 hidden_states,
@@ -272,7 +275,7 @@ def _patch_qwen3_5_linear_attn_varlen():
     ):
         attn_impl = getattr(self.config, "_attn_implementation", None)
         cu_seqlens = None
-        if attn_impl in ("flash_attention_2", "flash_attention_3", "fa4") and position_ids is not None:
+        if attn_impl in VARLEN_ATTENTION and position_ids is not None:
             pids = position_ids
             if pids.ndim == 3:
                 pids = pids[0]
@@ -546,11 +549,6 @@ def get_model(
 
     is_vlm_training = config.vlm is not None
 
-    if "Qwen3.5" in config.name or "qwen3_5" in config.name.lower():
-        _patch_qwen3_5_text_position_ids()
-        _patch_qwen3_5_moe_conversion_mapping()
-        _patch_qwen3_5_linear_attn_varlen()
-
     model_config = cast(
         PretrainedConfig,
         AutoConfig.from_pretrained(
@@ -584,8 +582,8 @@ def get_model(
 
         _hub_kernels._kernels_enabled = True
 
-    # Fallback Qwen3.5 patch detection from loaded config model_type
-    if getattr(model_config, "model_type", "").startswith("qwen3_5_moe"):
+    family = getattr(model_config, "model_type", "")
+    if family.startswith("qwen3_5"):
         _patch_qwen3_5_text_position_ids()
         _patch_qwen3_5_moe_conversion_mapping()
         _patch_qwen3_5_linear_attn_varlen()
@@ -710,6 +708,20 @@ def get_model(
             logger.info(f"Moving model {config.name} to {device}")
             model.to(device)
     logger.debug(f"Loaded model {config.name} in {time.perf_counter() - load_model_start_time:.2f} seconds")
+
+    # Only known HF text decoders thread packed positions through every token mixer.
+    # In particular the unpatched HF MoE DeltaNet and Mamba recurrences carry state across resets.
+    if not isinstance(model, PreTrainedModelPrimeRL) and family not in {
+        "llama",
+        "mistral",
+        "qwen2",
+        "qwen2_moe",
+        "qwen3",
+        "qwen3_moe",
+        "qwen3_5",
+        "qwen3_5_text",
+    }:
+        model.requires_single_sequence = True
 
     # For VLM models, optionally freeze the vision encoder
     if is_vlm_training and config.vlm.freeze_vision_encoder:

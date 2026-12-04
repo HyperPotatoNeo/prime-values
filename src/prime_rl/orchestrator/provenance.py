@@ -10,6 +10,10 @@ import verifiers.v1 as vf
 _STEP_LABEL = re.compile(r"(?:0|[1-9][0-9]*)\Z", re.ASCII)
 _MAX_STEP = str(np.iinfo(np.int64).max)
 
+MIN_POSITIVE_TEMPERATURE_KEY = "prime_rl_min_positive_temperature"
+NATIVE_VLLM_MIN_POSITIVE_TEMPERATURE = 0.01
+NATIVE_VLLM_URLS_ENV = "PRIME_RL_NATIVE_VLLM_URLS"
+
 
 def validate_weight_versions(node: vf.MessageNode) -> None:
     if node.weight_versions is None:

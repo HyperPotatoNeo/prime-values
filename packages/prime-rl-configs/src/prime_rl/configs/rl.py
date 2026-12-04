@@ -149,14 +149,23 @@ class SingleNodeDeploymentConfig(BaseDeploymentConfig):
     num_value_eval_gpus: int = Field(0, ge=0)
     """GPUs allocated to value evaluator replicas."""
 
+    num_ema_gpus: int = Field(0, ge=0, exclude_if=lambda value: value == 0)
+    """Dedicated EMA scorer GPUs. Zero keeps EMA on the policy trainer GPUs."""
+
     @model_validator(mode="after")
     def validate_gpu_count(self):
-        total = self.num_train_gpus + self.num_infer_gpus + self.num_value_train_gpus + self.num_value_eval_gpus
+        total = (
+            self.num_train_gpus
+            + self.num_infer_gpus
+            + self.num_value_train_gpus
+            + self.num_value_eval_gpus
+            + self.num_ema_gpus
+        )
         if total > self.gpus_per_node:
             raise ValueError(
                 f"Total GPU count ({total} = {self.num_train_gpus} policy train + "
                 f"{self.num_infer_gpus} policy infer + {self.num_value_train_gpus} value train + "
-                f"{self.num_value_eval_gpus} value eval)"
+                f"{self.num_value_eval_gpus} value eval + {self.num_ema_gpus} EMA)"
                 f" exceeds gpus_per_node ({self.gpus_per_node})."
             )
         return self
@@ -185,6 +194,9 @@ class MultiNodeDeploymentConfig(BaseDeploymentConfig):
 
     num_value_eval_nodes: int = Field(0, ge=0)
     """Dedicated value-evaluator nodes; the launcher starts one GPU replica per node."""
+
+    num_ema_nodes: int = Field(0, ge=0, exclude_if=lambda value: value == 0)
+    """Dedicated EMA scorer nodes. Zero keeps EMA on the policy trainer nodes."""
 
     @property
     def infer_nodes_per_replica(self) -> int:
@@ -517,6 +529,20 @@ class RLConfig(BaseConfig):
 
     @model_validator(mode="after")
     def validate_deployment(self):
+        if self.deployment.type == "single_node":
+            ema_width = self.deployment.num_ema_gpus
+            trainer_width = self.deployment.num_train_gpus
+        else:
+            ema_width = self.deployment.num_ema_nodes
+            trainer_width = self.deployment.num_train_nodes
+        if ema_width:
+            if ema_width != trainer_width:
+                raise ValueError("Dedicated EMA requires the same GPU or node count as the policy trainer")
+            self.trainer.dedicated_ema = True
+            self.trainer.validate_ema_kl()
+        elif self.trainer.dedicated_ema:
+            raise ValueError("trainer.dedicated_ema requires a positive deployment EMA allocation")
+
         if self.deployment.type == "multi_node":
             if self.slurm is None:
                 raise ValueError("Must use SLURM for multi-node deployment.")
@@ -609,6 +635,7 @@ class RLConfig(BaseConfig):
             elif self.weight_broadcast.type == "filesystem":
                 self.trainer.weight_broadcast = TrainerFileSystemWeightBroadcastConfig()
                 self.orchestrator.weight_broadcast = OrchestratorFileSystemWeightBroadcastConfig()
+            self.trainer.validate_ema_kl()
             if self.inference is not None:
                 self.inference.weight_broadcast = InferenceWeightBroadcastConfig(type=self.weight_broadcast.type)
 
@@ -910,10 +937,8 @@ class RLConfig(BaseConfig):
         so pin logical clients with ``X-data-parallel-rank``. Multi-node SLURM
         runs expose a vllm-router URL instead; the router balances across
         per-rank backend URLs and forwards request headers, so the orchestrator
-        must not inject a DP-rank header there. When no train env samples from
-        the policy (e.g. sft_distill), also set base_url — policy-sourced
-        algorithms rely on the ClientConfig default (``["http://localhost:8000/v1"]``)
-        which already matches the auto-launched policy vLLM at inference.server.port = 8000.
+        must not inject a DP-rank header there. For a local listener, generate
+        an unambiguous address when the user did not specify a base URL.
         """
         if self.inference is None:
             return self
@@ -923,10 +948,21 @@ class RLConfig(BaseConfig):
                 client.dp_rank_count = 1
             else:
                 client.dp_rank_count = self.inference.data_parallel_size_local or self.inference.parallel.dp
-        if not self.orchestrator.any_policy_sourced and "base_url" not in client.model_fields_set:
-            host = self.inference.server.host or "localhost"
-            port = self.inference.server.port
-            client.base_url = [f"http://{host}:{port}/v1"]
+        if "base_url" not in client.model_fields_set and not client.is_elastic:
+            listener = self.inference.vllm_tcp_listener
+            if self.deployment.type == "single_node" and listener is not None:
+                scheme, host, port = listener
+                if host in ("0.0.0.0", "localhost"):
+                    host = "127.0.0.1"
+                elif host == "::":
+                    host = "::1"
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                client.base_url = [f"{scheme}://{host}:{port}/v1"]
+            elif not self.orchestrator.any_policy_sourced:
+                host = self.inference.server.host or "localhost"
+                port = self.inference.server.port
+                client.base_url = [f"http://{host}:{port}/v1"]
         return self
 
     @model_validator(mode="after")

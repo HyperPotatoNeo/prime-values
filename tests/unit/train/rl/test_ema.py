@@ -27,6 +27,35 @@ def test_reverse_kl_matches_exact_off_policy_expectation_and_gradient(logits):
     assert torch.autograd.grad(estimate, (sampler, reference), allow_unused=True) == (None, None)
 
 
+def test_reverse_kl_compiles_with_its_analytic_gradient():
+    policy = torch.tensor([-1.0, -2.0], requires_grad=True)
+    reference, sampler = torch.tensor([-0.5, -2.5]), torch.tensor([-1.75, -2.2])
+    compiled = torch.compile(reverse_kl_under_sampler, backend="aot_eager", fullgraph=True)
+    scores = compiled(policy, reference, sampler)
+    torch.testing.assert_close(scores, reverse_kl_under_sampler(policy, reference, sampler))
+    torch.testing.assert_close(
+        torch.autograd.grad(scores.sum(), policy)[0], (policy - sampler).exp() * (policy - reference)
+    )
+
+
+def test_reverse_kl_retains_finite_fp32_values_and_gradients_across_likelihood_ratios():
+    # Equal and nearly equal distributions with a huge importance ratio, a much
+    # likelier reference, and a derivative representable only after loss scaling.
+    policy = torch.tensor([-1.0, -1.0, -20.0, -21.0, -1.0], requires_grad=True)
+    reference = torch.tensor([-1.0, -1.001, -1.0, -1.0, -1.001])
+    sampler = torch.tensor([-1000.0, -92.0, -19.0, -1.0, -98.0])
+    weights = torch.tensor([1.0, 1.0, 1.0, 1.0, 0.01])
+    statistic = reverse_kl_under_sampler(policy, reference, sampler)
+    (gradient,) = torch.autograd.grad(statistic, policy, weights)
+
+    delta = reference.double() - policy.detach().double()
+    ratio = (policy.detach().double() - sampler.double()).exp()
+    expected = torch.where(delta == 0, 0.0, ratio * (delta.expm1() - delta))
+    expected_gradient = torch.where(delta == 0, 0.0, -weights * ratio * delta)
+    torch.testing.assert_close(statistic.double(), expected, rtol=1e-5, atol=0)
+    torch.testing.assert_close(gradient.double(), expected_gradient, rtol=1e-5, atol=0)
+
+
 @pytest.mark.parametrize("cap", [None, 0.5, 2.0])
 @pytest.mark.parametrize("coefficient", [0.0, 0.03])
 def test_reinforce_matches_matched_objective_with_masks_and_weights(cap, coefficient):
@@ -123,28 +152,100 @@ def test_ema_config_rejects_invalid_numbers(field, value):
         EMAKLConfig(**{field: value})
 
 
+@pytest.mark.parametrize("loss_type", ["reinforce", "default"])
 @pytest.mark.parametrize(
     "override",
     [
         {"max_concurrent_runs": 2},
         {"model": {"cp": 2}},
         {"model": {"lora": {}}},
-        {"model": {"impl": "hf"}},
-        {"model": {"name": "Qwen/Qwen3-0.6B"}},
-        {"model": {"fused_lm_head_token_chunk_size": "disabled"}},
         {"model": {"fp8": True}},
         {"enable_router_replay": True},
         {"weight_broadcast": {"type": "nccl", "quantize_in_weight_transfer": True}},
     ],
 )
-def test_ema_config_rejects_unsupported_runtime(override):
+def test_ema_config_rejects_unsupported_runtime(override, loss_type):
     config = {
         "model": {"name": "Qwen/Qwen3-4B", "impl": "custom", **override.get("model", {})},
-        "loss": {"type": "reinforce", "ema_kl": {"coefficient": 0.01}},
+        "loss": {"type": loss_type, "ema_kl": {"coefficient": 0.01}},
         **{key: value for key, value in override.items() if key != "model"},
     }
     with pytest.raises(ValidationError, match="EMA KL"):
         TrainerConfig(**config)
+
+
+@pytest.mark.parametrize("loss_type", ["reinforce", "default"])
+@pytest.mark.parametrize("model", [{"impl": "hf"}, {"name": "Qwen/Qwen3-0.6B"}, {"impl": "auto"}])
+def test_ema_config_has_no_model_name_or_implementation_restriction(model, loss_type):
+    config = TrainerConfig(model=model, loss={"type": loss_type, "ema_kl": {"coefficient": 0.01}})
+    assert config.loss.resident_reference() == EMAKLConfig(coefficient=0.01, decay=0.95)
+
+
+def test_dense_llama_ema_scores_and_masked_policy_gradient():
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from prime_rl.trainer.model import forward
+    from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
+    from prime_rl.trainer.rl.loss import complete_token_scores, policy_prediction_targets, shift_tensor_right
+
+    cfg = TrainerConfig(
+        model={"impl": "hf", "fused_lm_head_token_chunk_size": "disabled"},
+        loss={"type": "default", "adv_tau": 0, "kl_tau": 0, "ema_kl": {"coefficient": 0.01}},
+    )
+    torch.manual_seed(7)
+    policy = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            attn_implementation="eager",
+        )
+    ).eval()
+    inject_prime_lm_head(policy)
+    ema = EMAReference(copy.deepcopy(policy), policy, decay=0.95)
+    with torch.no_grad():
+        policy.lm_head.weight.mul_(1.5)
+    ids = torch.tensor([[4, 2, 1, 8], [7, 6, 3, 9]])
+    positions = torch.arange(4).expand_as(ids)
+    target_temperatures = torch.tensor([[1.0, 0.5, 1.7, 0.8], [1.0, 1.2, 0.9, 2.0]])
+    labels, temps = policy_prediction_targets(ids, target_temperatures)
+    torch.testing.assert_close(temps[:, :-1], target_temperatures[:, 1:])
+    scores = ema.score(
+        ids,
+        positions,
+        labels=labels,
+        temperature=temps,
+        packing_metadata=None,
+        expected_version=0,
+    )
+
+    def categorical(model):
+        hidden = model.model(ids, position_ids=positions).last_hidden_state
+        logits = torch.nn.functional.linear(hidden[:, :-1], model.lm_head.weight) / target_temperatures[:, 1:, None]
+        sampled = logits.log_softmax(-1).gather(-1, ids[:, 1:, None]).squeeze(-1)
+        return torch.cat((torch.zeros_like(sampled[:, :1]), sampled), dim=1)
+
+    torch.testing.assert_close(scores, categorical(ema.model))
+    assert not scores.requires_grad
+    output = forward(policy, ids, positions, labels=labels, temperature=temps)
+    complete_token_scores(output, labels, temps, with_entropy=True)
+    logp = shift_tensor_right(output["logprobs"]).flatten()
+    oracle = categorical(policy).flatten()
+    torch.testing.assert_close(logp, oracle)
+    sampler = logp.detach() + 0.17
+    mask = torch.tensor([False, True, False, True, False, True, True, False])
+    weights = torch.linspace(0.25, 2, logp.numel())
+    loss = setup_rl_loss_fn(cfg.loss)(
+        LossInputs(logp, sampler, None, torch.zeros_like(logp), mask, weights, scores.flatten())
+    ).loss
+    grad = torch.autograd.grad(loss, policy.lm_head.weight)[0]
+    gap = oracle[mask] - scores.flatten()[mask]
+    expected = (0.01 * weights[mask] * (oracle[mask] - sampler[mask]).exp() * gap).detach()
+    oracle_grad = torch.autograd.grad(oracle[mask], policy.lm_head.weight, expected)[0]
+    torch.testing.assert_close(grad, oracle_grad)
 
 
 def test_checkpoint_manager_restores_ema_and_rejects_missing_state(tmp_path):
@@ -156,7 +257,7 @@ def test_checkpoint_manager_restores_ema_and_rejects_missing_state(tmp_path):
 
     policy = nn.Linear(3, 2)
     optimizer = torch.optim.AdamW(policy.parameters(), lr=0.01)
-    scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.25)
     progress = Progress(step=3, total_tokens=27, total_samples=4)
     ema = EMAReference(copy.deepcopy(policy), policy, 0.95)
     policy(torch.ones(1, 3)).sum().backward()
@@ -181,6 +282,13 @@ def test_checkpoint_manager_restores_ema_and_rejects_missing_state(tmp_path):
     assert progress == Progress(step=3, total_tokens=27, total_samples=4)
     with pytest.raises(ValueError, match="reserved"):
         AppState(policy, [optimizer], scheduler, progress, {"model": ema}).state_dict()
+
+    fresh_optimizer = torch.optim.AdamW(policy.parameters(), lr=0.2)
+    fresh_scheduler = torch.optim.lr_scheduler.StepLR(fresh_optimizer, step_size=1, gamma=0.25)
+    skip = CheckpointManager(tmp_path, CheckpointConfig(skip_optimizer=True))
+    skip.additional_state["ema_reference"] = ema
+    skip.load_from_path(tmp_path / "with-ema", policy, [fresh_optimizer], fresh_scheduler, progress)
+    assert fresh_optimizer.param_groups[0]["lr"] == fresh_scheduler.get_last_lr()[0] == 0.0025
 
     manager.additional_state.clear()
     manager.save_to_path(tmp_path / "without-ema", policy, [optimizer], scheduler, progress)

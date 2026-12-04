@@ -6,9 +6,17 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import verifiers.v1 as vf
+from verifiers.v1.configs.agent import WireAgentConfig
+from verifiers.v1.configs.client import EvalClientConfig, TrainClientConfig
 
+from prime_rl.configs.orchestrator import TrainEnvConfig
+from prime_rl.orchestrator.envs import TrainEnv
+from prime_rl.orchestrator.episodes import UnsupportedEpisodeError, from_episode
 from prime_rl.orchestrator.metrics import TrainRollouts
+from prime_rl.orchestrator.provenance import MIN_POSITIVE_TEMPERATURE_KEY, NATIVE_VLLM_URLS_ENV
 from prime_rl.orchestrator.train_sink import TrainSink
+from prime_rl.orchestrator.trajectories import materialize_training_data
 from prime_rl.orchestrator.value_context import TokenPrefix
 from prime_rl.transport import TrainingSample
 from prime_rl.value.trajectory import snapshot_value_trajectory
@@ -85,6 +93,129 @@ def _group_sink(
     sink.pre_filter_dropped = 0
     sink.pre_filter_dropped_by_name = {}
     return sink, env
+
+
+def _two_turn_episode(temperatures, *, client=None, agent_temperature=None):
+    nodes = [
+        vf.MessageNode(message=vf.UserMessage(content="question"), token_ids=[1], mask=[False]),
+        vf.MessageNode(
+            parent=0,
+            message=vf.AssistantMessage(content="first answer"),
+            token_ids=[2, 3],
+            sampled=True,
+            mask=[False, True],
+            logprobs=[-0.2],
+        ),
+        vf.MessageNode(parent=1, message=vf.UserMessage(content="follow up"), token_ids=[4], mask=[False]),
+        vf.MessageNode(
+            parent=2,
+            message=vf.AssistantMessage(content="second answer"),
+            token_ids=[5, 6],
+            sampled=True,
+            mask=[True, True],
+            logprobs=[-0.3, -0.4],
+        ),
+    ]
+    agent = WireAgentConfig(
+        model="fixture",
+        client=client,
+        sampling=vf.SamplingConfig(temperature=agent_temperature) if agent_temperature is not None else None,
+    )
+    trace = vf.WireTrace(
+        task=vf.TraceTask(type="fixture", data=vf.WireTaskData(idx=0, prompt="question")),
+        agent=vf.AgentInfo(config=agent),
+        nodes=nodes,
+        calls=[
+            vf.ModelCall(node=index, sampling={"temperature": temperature}, finish_reason="stop")
+            for index, temperature in zip((1, 3), temperatures, strict=True)
+        ],
+        ok=True,
+    )
+    return vf.WireEpisode(task=trace.task, env=vf.EnvInfo(id="fixture"), traces=[trace], ok=True)
+
+
+@pytest.mark.parametrize(
+    ("temperatures", "agent_temperature", "action_temperatures"),
+    [
+        ((0.5, 1.5), None, (0.5, 1.5)),
+        ((None, None), None, (0.8, 0.8)),
+        ((None, None), 0.7, (0.7, 0.7)),
+    ],
+)
+def test_rl_group_preserves_call_temperatures_through_rollout_materialization(
+    temperatures, agent_temperature, action_temperatures
+):
+    episode = _two_turn_episode(temperatures, agent_temperature=agent_temperature)
+    rollout = from_episode(vf.WireEpisode.model_validate_json(episode.model_dump_json()))
+    rollout.group_id = uuid.UUID(int=0)
+    sink, env = _group_sink([rollout], minimum_group_size=1)
+    sink.mm_token_type_ids_mapping = None
+    env.algorithm.action_loss_type = "rl"
+    env.algorithm.value_evaluator = None
+    env.algorithm.finalize_rollout = AsyncMock()
+    env.sampler = SimpleNamespace(samples_from_live_policy=True)
+    env.sampling_args["temperature"] = 0.8
+
+    async def run_test():
+        await sink.process_rollout(rollout)
+        await sink.process_group(rollout.group_id)
+
+    asyncio.run(run_test())
+    (sample,) = sink.pending_batch[0].samples
+    first, second = action_temperatures
+    assert sample.token_ids == [1, 2, 3, 4, 5, 6]
+    assert sample.mask == [False, False, True, False, True, True]
+    assert sample.temperatures == [1.0, 1.0, first, 1.0, second, second]
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [("native", 0.01), ("external", 0.001), ("override", 0.001), ("custom", 0.001), ("frozen", 0.001)],
+)
+def test_temperature_floor_only_follows_the_dispatched_native_vllm_route(monkeypatch, route, expected):
+    native = "http://localhost:8000/v1"
+    external = "http://remote.example:8000/v1"
+    monkeypatch.setenv(NATIVE_VLLM_URLS_ENV, native)
+    dispatch = TrainClientConfig(base_url=external if route == "external" else native)
+    actual = TrainClientConfig(base_url=external) if route == "override" else dispatch
+    if route == "custom":
+        actual = EvalClientConfig(base_url=native)
+    episode = _two_turn_episode((0.001, 1.0), client=actual)
+    episode.traces[0].info[MIN_POSITIVE_TEMPERATURE_KEY] = 0.9
+    env = TrainEnv.__new__(TrainEnv)
+    env.config = TrainEnvConfig.model_construct(training_projection=None)
+    env.sampler = SimpleNamespace(samples_from_live_policy=route != "frozen")
+    env.run_episode = AsyncMock(return_value=episode)
+
+    rollout = asyncio.run(env.run_rollout(dispatch, 0, "fixture", None))
+    (sample,) = materialize_training_data(rollout, rl_temperature=0.8).samples
+    assert sample.temperatures == [1.0, 1.0, expected, 1.0, 1.0, 1.0]
+
+
+@pytest.mark.parametrize(
+    "invalid", ["zero", "bad_fallback", "duplicate_call", "missing_logprob", "missing_call", "missing_temperature"]
+)
+def test_rl_temperature_rejects_invalid_present_metadata(invalid):
+    trace = _two_turn_episode((0.5, 1.5)).traces[0]
+    fallback = 0.8
+    if invalid == "zero":
+        trace.calls[0].sampling.temperature = 0.0
+    elif invalid == "bad_fallback":
+        trace.calls.clear()
+        fallback = float("nan")
+    elif invalid == "duplicate_call":
+        trace.calls.append(trace.calls[0].model_copy())
+    elif invalid == "missing_logprob":
+        trace.nodes[1].logprobs.clear()
+    elif invalid == "missing_call":
+        trace.calls.pop()
+    else:
+        trace.calls[1].sampling.temperature = None
+    with pytest.raises(
+        UnsupportedEpisodeError,
+        match="positive temperature|ambiguous sampled call|behavior logprobs|missing recorded sampling temperature",
+    ):
+        materialize_training_data(trace, rl_temperature=fallback)
 
 
 def test_incomplete_leave_one_out_group_is_dropped():
@@ -356,6 +487,7 @@ def test_overflow_escapes_add_before_rollout_or_pending_state_mutates():
         rollout.value_prefix = old_prefix
 
         algorithm = SimpleNamespace(
+            action_loss_type="rl",
             value_evaluator=SimpleNamespace(evaluate=AsyncMock()),
             finalize_rollout=AsyncMock(),
         )
@@ -363,7 +495,9 @@ def test_overflow_escapes_add_before_rollout_or_pending_state_mutates():
         sink.mm_token_type_ids_mapping = None
         sink.train_envs = SimpleNamespace(
             get=lambda _name: SimpleNamespace(
-                algorithm=algorithm, sampler=SimpleNamespace(samples_from_live_policy=True)
+                algorithm=algorithm,
+                sampler=SimpleNamespace(samples_from_live_policy=True),
+                sampling_args={"temperature": 1.0},
             )
         )
         sink._value_seq_len = 3
