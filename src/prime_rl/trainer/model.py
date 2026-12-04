@@ -234,7 +234,7 @@ def _patch_qwen3_5_linear_attn_varlen():
     ):
         if position_ids is not None and position_ids.ndim == 3:
             position_ids = position_ids[0]
-        if self.block_type != "linear_attention":
+        if getattr(self, "block_type", getattr(self, "layer_type", None)) != "linear_attention":
             return _dec_orig(
                 self,
                 hidden_states,
