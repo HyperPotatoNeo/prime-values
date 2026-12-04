@@ -6,6 +6,15 @@ from itertools import accumulate
 
 import torch
 
+VARLEN_ATTENTION = frozenset({"flash_attention_2", "flash_attention_3", "fa4"})
+
+
+def model_supports_sequence_packing(model: torch.nn.Module) -> bool:
+    """Whether independent records can share a row without leaking attention or recurrent state."""
+    return getattr(model.config, "_attn_implementation", None) in VARLEN_ATTENTION and not getattr(
+        model, "requires_single_sequence", False
+    )
+
 
 @dataclass(frozen=True, eq=False)
 class PackedSequenceMetadata:

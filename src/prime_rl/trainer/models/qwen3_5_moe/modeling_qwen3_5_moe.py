@@ -784,6 +784,13 @@ class Qwen3_5MoePreTrainedModel(PreTrainedModelPrimeRL):
     }
 
     @classmethod
+    def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
+        # Upstream Qwen3.5 rule. vLLM allocates A_log in fp32 but the gated norm in the model dtype, so an fp32 norm
+        # would only be narrowed on every load. The converter leaves linear_attn untouched: the training name is the
+        # served name (F32 in the Qwen3.5-35B-A3B checkpoint).
+        return name.endswith("linear_attn.A_log")
+
+    @classmethod
     def is_hf_state_dict(cls, state_dict: dict[str, Tensor]) -> bool:
         return any(
             "mlp.experts.1.up_proj" in name

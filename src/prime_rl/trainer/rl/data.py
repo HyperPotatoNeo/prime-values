@@ -1,3 +1,4 @@
+import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TypedDict
@@ -62,62 +63,80 @@ class TensorMicroBatch(TypedDict):
 
 
 class FakeDataLoader:
-    def __init__(self, config: FakeDataLoaderConfig, seq_len: int, dp_world_size: int):
+    def __init__(
+        self,
+        config: FakeDataLoaderConfig,
+        seq_len: int,
+        dp_world_size: int,
+        *,
+        pack_sequences: bool = True,
+        vocab_size: int | None = None,
+        completed_steps: int = 0,
+    ):
         self.world = get_world()
         self.dp_world_size = dp_world_size
         self.non_dp_world_size = self.world.world_size // self.dp_world_size
         self.dp_rank = self.world.rank // self.non_dp_world_size
 
-        self.batch_size = config.batch_size
+        self.vocab_size = vocab_size
+        self.batch_size = config.batch_size or 2
+        if vocab_size is not None:
+            if vocab_size <= 0 or seq_len < 2:
+                raise ValueError("Synthetic EMA examples need a positive vocabulary size and at least two tokens")
+            self.batch_size = config.batch_size or max(2, dp_world_size)
+            if self.batch_size % dp_world_size:
+                raise ValueError(
+                    f"Fake global batch size {self.batch_size} must be divisible by data-parallel size {dp_world_size}"
+                )
         self.num_micro_batches = self.batch_size // self.dp_world_size
         self.seq_len = seq_len
-        self.generate_samples = config.generate_samples
-        self.batch_counter = 0
+        self.generate_samples = config.generate_samples and pack_sequences
+        self.batch_counter = completed_steps
         self.multi_run_manager = get_multi_run_manager()
 
     def wait_for_batch(self) -> None:
         return
 
     def get_batch(self) -> list[TensorMicroBatch]:
-        if not self.generate_samples:
-            get_micro_batch_fn = self._get_micro_batch
-        else:
-            get_micro_batch_fn = self._get_sample_micro_batch
-
         # This is a pretty ugly hack to ensure that all CP ranks in a data parallel group receive the same micro batch.
         micro_batches = []
         for micro_batch_idx in range(self.num_micro_batches):
             seed = self.dp_rank * 1000000 + self.batch_counter * 1000 + micro_batch_idx
             generator = torch.Generator().manual_seed(seed)
-            micro_batches.append(get_micro_batch_fn(generator))
+            micro_batches.append(self._get_micro_batch(generator))
 
         self.batch_counter += 1
         return micro_batches
 
-    def _get_sample_micro_batch(self, generator: torch.Generator) -> TensorMicroBatch:
-        total_seq_len = 0
-        input_ids = []
-        position_ids = []
-        sequence_lengths = []
-
-        while total_seq_len < self.seq_len:
-            # Generate reasonably long documents
-            seq_len_to_generate = torch.randint(1, self.seq_len // 8, (1,), generator=generator).item()
-            if seq_len_to_generate + total_seq_len > self.seq_len:
-                seq_len_to_generate = self.seq_len - total_seq_len
-            total_seq_len += seq_len_to_generate
-            sequence_lengths.append(seq_len_to_generate)
-            tmp_input_ids = torch.randint(0, 120000, (seq_len_to_generate,), generator=generator).long()
-            tmp_position_ids = torch.arange(seq_len_to_generate).long()
-
-            input_ids.append(tmp_input_ids)
-            position_ids.append(tmp_position_ids)
-
-        input_ids = torch.cat(input_ids, dim=0)
-        position_ids = torch.cat(position_ids, dim=0)
-        loss_mask = torch.ones(input_ids.shape[0], dtype=torch.bool)
-        advantages = torch.randn(input_ids.shape[0], generator=generator)
-        inference_logprobs = torch.randn(input_ids.shape[0], generator=generator)
+    def _get_micro_batch(self, generator: torch.Generator) -> TensorMicroBatch:
+        token_cap = 120000 if self.generate_samples else 100
+        vocab_size = min(token_cap, self.vocab_size or token_cap)
+        if self.generate_samples:
+            min_length = 2 if self.vocab_size is not None else 1
+            remaining = self.seq_len
+            sequence_lengths = []
+            token_rows = []
+            while remaining:
+                length = torch.randint(
+                    min_length, max(min_length + 1, self.seq_len // 8), (1,), generator=generator
+                ).item()
+                length = min(length, remaining)
+                sequence_lengths.append(length)
+                token_rows.append(torch.randint(vocab_size, (length,), generator=generator))
+                remaining -= length
+            input_ids = torch.cat(token_rows)
+            position_ids = torch.cat([torch.arange(length) for length in sequence_lengths])
+        else:
+            sequence_lengths = [self.seq_len]
+            input_ids = torch.randint(vocab_size, (self.seq_len,), generator=generator)
+            position_ids = torch.arange(self.seq_len)
+        advantages = torch.randn(self.seq_len, generator=generator)
+        if self.vocab_size is not None:
+            loss_mask = position_ids != 0
+            inference_logprobs = torch.full((self.seq_len,), -math.log(vocab_size))
+        else:
+            loss_mask = torch.ones(self.seq_len, dtype=torch.bool)
+            inference_logprobs = torch.randn(self.seq_len, generator=generator)
         lora_num_tokens = torch.zeros(self.multi_run_manager.max_runs, dtype=torch.int32)
         lora_num_tokens[0] = input_ids.shape[0]
 
@@ -143,39 +162,6 @@ class FakeDataLoader:
             "token_policy_versions": None,
         }
 
-    def _get_micro_batch(self, generator: torch.Generator) -> TensorMicroBatch:
-        lora_num_tokens = torch.zeros(self.multi_run_manager.max_runs, dtype=torch.int32)
-        lora_num_tokens[0] = self.seq_len
-        return {
-            "input_ids": torch.randint(
-                0,
-                100,
-                (
-                    1,
-                    self.seq_len,
-                ),
-                generator=generator,
-            ),
-            "position_ids": torch.cat([torch.arange(self.seq_len)]).unsqueeze(0),
-            "advantages": torch.randn(self.seq_len, generator=generator).unsqueeze(0),
-            "inference_logprobs": torch.randn(self.seq_len, generator=generator).unsqueeze(0),
-            "ref_logprobs": None,
-            "temperatures": torch.ones(self.seq_len).unsqueeze(0),
-            "env_names": ["fake"] * self.seq_len,
-            "sequence_lengths": [self.seq_len],
-            "loss_mask": torch.ones(self.seq_len, dtype=torch.bool).unsqueeze(0),
-            "lora_num_tokens": lora_num_tokens,
-            "routed_experts": None,
-            "mm_kwargs": None,
-            "mm_token_type_ids": None,
-            "rl_weights": None,
-            "ce_weights": None,
-            "ref_kl_weights": None,
-            "run_id": None,
-            "run_step": None,
-            "token_policy_versions": None,
-        }
-
 
 class DataLoader:
     """Loads serialized data from a data path written by the orchestrator."""
@@ -189,6 +175,8 @@ class DataLoader:
         pad_to_multiple_of: int,
         bin_cost: Callable[[Sequence[int]], int],
         config: TransportConfig,
+        *,
+        pack_sequences: bool = True,
     ):
         self.world = get_world()
 
@@ -200,6 +188,7 @@ class DataLoader:
                 pad_to_multiple_of=pad_to_multiple_of,
                 bin_cost=bin_cost,
                 start_step=start_step,
+                pack_sequences=pack_sequences,
             )
 
         non_dp_world_size = self.world.world_size // dp_world_size

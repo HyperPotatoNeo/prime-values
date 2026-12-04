@@ -149,14 +149,23 @@ class SingleNodeDeploymentConfig(BaseDeploymentConfig):
     num_value_eval_gpus: int = Field(0, ge=0)
     """GPUs allocated to value evaluator replicas."""
 
+    num_ema_gpus: int = Field(0, ge=0, exclude_if=lambda value: value == 0)
+    """Dedicated EMA scorer GPUs. Zero keeps EMA on the policy trainer GPUs."""
+
     @model_validator(mode="after")
     def validate_gpu_count(self):
-        total = self.num_train_gpus + self.num_infer_gpus + self.num_value_train_gpus + self.num_value_eval_gpus
+        total = (
+            self.num_train_gpus
+            + self.num_infer_gpus
+            + self.num_value_train_gpus
+            + self.num_value_eval_gpus
+            + self.num_ema_gpus
+        )
         if total > self.gpus_per_node:
             raise ValueError(
                 f"Total GPU count ({total} = {self.num_train_gpus} policy train + "
                 f"{self.num_infer_gpus} policy infer + {self.num_value_train_gpus} value train + "
-                f"{self.num_value_eval_gpus} value eval)"
+                f"{self.num_value_eval_gpus} value eval + {self.num_ema_gpus} EMA)"
                 f" exceeds gpus_per_node ({self.gpus_per_node})."
             )
         return self
@@ -185,6 +194,9 @@ class MultiNodeDeploymentConfig(BaseDeploymentConfig):
 
     num_value_eval_nodes: int = Field(0, ge=0)
     """Dedicated value-evaluator nodes; the launcher starts one GPU replica per node."""
+
+    num_ema_nodes: int = Field(0, ge=0, exclude_if=lambda value: value == 0)
+    """Dedicated EMA scorer nodes. Zero keeps EMA on the policy trainer nodes."""
 
     @property
     def infer_nodes_per_replica(self) -> int:
@@ -517,6 +529,20 @@ class RLConfig(BaseConfig):
 
     @model_validator(mode="after")
     def validate_deployment(self):
+        if self.deployment.type == "single_node":
+            ema_width = self.deployment.num_ema_gpus
+            trainer_width = self.deployment.num_train_gpus
+        else:
+            ema_width = self.deployment.num_ema_nodes
+            trainer_width = self.deployment.num_train_nodes
+        if ema_width:
+            if ema_width != trainer_width:
+                raise ValueError("Dedicated EMA requires the same GPU or node count as the policy trainer")
+            self.trainer.dedicated_ema = True
+            self.trainer.validate_ema_kl()
+        elif self.trainer.dedicated_ema:
+            raise ValueError("trainer.dedicated_ema requires a positive deployment EMA allocation")
+
         if self.deployment.type == "multi_node":
             if self.slurm is None:
                 raise ValueError("Must use SLURM for multi-node deployment.")
@@ -609,6 +635,7 @@ class RLConfig(BaseConfig):
             elif self.weight_broadcast.type == "filesystem":
                 self.trainer.weight_broadcast = TrainerFileSystemWeightBroadcastConfig()
                 self.orchestrator.weight_broadcast = OrchestratorFileSystemWeightBroadcastConfig()
+            self.trainer.validate_ema_kl()
             if self.inference is not None:
                 self.inference.weight_broadcast = InferenceWeightBroadcastConfig(type=self.weight_broadcast.type)
 

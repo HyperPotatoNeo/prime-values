@@ -133,6 +133,12 @@ class Glm4MoePreTrainedModel(PreTrainedModelPrimeRL):
         super()._init_weights(module)
 
     @classmethod
+    def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
+        # Upstream's router selection bias is this fork's `mlp.expert_bias`, served as
+        # `mlp.gate.e_score_correction_bias` (F32 in the GLM-4.5-Air checkpoint).
+        return name.endswith("mlp.expert_bias")
+
+    @classmethod
     def is_hf_state_dict(cls, state_dict: dict[str, Tensor]) -> bool:
         """Check if the state dict contains MoE layers in HuggingFace format."""
         # Check for old per-expert format or new fused format (transformers 5.0+)

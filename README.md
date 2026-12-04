@@ -248,7 +248,7 @@ Check out the [docs](docs) directory for in-depth guides on how to use PRIME-RL.
 - [**Training**](docs/training.md) - RL, SFT, evals, checkpointing, observability, rules of thumb
 - [**Value Functions**](docs/value-functions.md) - Async critic topology, GAE targets, baselines, warmup, and checkpoints
 - [**Scaling**](docs/scaling.md) - Single-GPU through multi-node, FSDP/EP/CP, SLURM, benchmarking
-- [**Algorithms**](docs/algorithms.md) - Async/off-policy training, the AIPO loss, advantage and filter plugins, trajectory merging
+- [**Algorithms**](docs/algorithms.md) - Async/off-policy training, the AIPO loss, [EMA KL regularization](docs/algorithms.md#reinforce-and-ema-kl), advantage and filter plugins, trajectory merging
 - [**Advanced**](docs/advanced.md) - Custom modeling, multimodal training, LoRA, multi-tenant training
 - [**Development**](docs/development.md) - Test suite, pre-commit hooks, adding a new model
 

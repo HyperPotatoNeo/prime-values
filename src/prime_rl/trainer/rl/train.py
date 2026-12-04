@@ -17,7 +17,7 @@ from prime_rl.trainer.ckpt import setup_ckpt_managers
 from prime_rl.trainer.multi_ckpt import setup_multi_checkpoint_manager
 from prime_rl.trainer.optim import setup_optimizer, setup_multi_optimizer
 from prime_rl.trainer.scheduler import setup_scheduler, setup_multi_scheduler
-from prime_rl.configs.trainer import ReinforceLossConfig, TrainerConfig
+from prime_rl.configs.trainer import TrainerConfig
 from prime_rl.trainer.rl.data import DataLoader, FakeDataLoader
 from prime_rl.utils.cp import (
     gather_for_cp,
@@ -26,12 +26,13 @@ from prime_rl.utils.cp import (
     shard_for_cp,
 )
 from prime_rl.utils.logger import format_time, setup_logger
+from prime_rl.trainer.rl.ema import setup_ema_reference
 from prime_rl.trainer.rl.loss import (
-    compute_entropy,
+    complete_token_scores,
     compute_loss,
-    selective_log_softmax,
+    split_token_stream,
     setup_rl_loss_fn,
-    shift_tensor_left,
+    policy_prediction_targets,
     shift_tensor_right,
 )
 from prime_rl.trainer.rl.metrics import (
@@ -43,7 +44,7 @@ from prime_rl.trainer.rl.metrics import (
     policy_version_reference,
     prepare_token_env_ids,
 )
-from prime_rl.trainer.rl.normalization import global_loss_scales
+from prime_rl.trainer.rl.normalization import global_policy_batch_counts
 from prime_rl.trainer.rl.token_export import setup_token_exporter
 from prime_rl.trainer.model import (
     forward,
@@ -71,7 +72,7 @@ from prime_rl.trainer.utils import (
 from prime_rl.trainer.world import get_world
 from prime_rl.trainer.runs import setup_multi_run_manager, Progress, get_multi_run_manager
 from prime_rl.trainer.models.layers.lora import set_lora_num_tokens
-from prime_rl.utils.sequence import prepare_packed_sequence_metadata
+from prime_rl.utils.sequence import model_supports_sequence_packing, prepare_packed_sequence_metadata
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.metrics_server import HealthServer, MetricsServer, RunStats
 from prime_rl.utils.monitor import setup_monitor
@@ -135,6 +136,7 @@ def train(config: TrainerConfig):
 
     # Resolve ep="auto" to a concrete integer before creating parallel dims
     resolve_ep(config.model)
+    config.validate_ema_kl()
 
     # Initialize parallel dimensions
     parallel_dims = get_parallel_dims(config.model)
@@ -161,15 +163,14 @@ def train(config: TrainerConfig):
     loading_from_ckpt_later = config.ckpt and checkpoint_step is not None
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
 
-    ema = None
-    ema_kl = config.loss.ema_kl if isinstance(config.loss, ReinforceLossConfig) else None
-    if ema_kl is not None and ema_kl.coefficient:
-        from prime_rl.trainer.rl.ema import EMAReference
-
-        reference = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
-        ema = EMAReference(reference, model, ema_kl.decay)
-        if ckpt_manager is not None:
-            ckpt_manager.additional_state["ema_reference"] = ema
+    ema = setup_ema_reference(
+        config,
+        model,
+        lambda: setup_model(config.model, parallel_dims, loading_from_ckpt_later),
+        restoring_from_checkpoint=bool(loading_from_ckpt_later),
+    )
+    if ema is not None and ckpt_manager is not None:
+        ckpt_manager.additional_state["ema_reference"] = ema
 
     logger.info(f"Initializing tokenizer ({config.tokenizer})")
     tokenizer = setup_tokenizer(config.tokenizer)
@@ -244,11 +245,16 @@ def train(config: TrainerConfig):
     progress = Progress()
     if checkpoint_step is not None:
         ckpt_manager.load(checkpoint_step, model, [optimizer], scheduler, progress)
+        if progress.step != checkpoint_step:
+            raise ValueError(f"Trainer progress {progress.step} disagrees with checkpoint step {checkpoint_step}")
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
         logger.info(f"Resuming training from checkpoint step {checkpoint_step}")
         if weight_broadcast is not None:
             weight_broadcast.synchronize_restored_weights(model, checkpoint_step)
+
+    if ema is not None:
+        ema.bind_checkpoint_step(progress.step - 1)
 
     logger.info(
         f"Starting from step {progress.step} (total_tokens={progress.total_tokens}, total_samples={progress.total_samples})"
@@ -256,8 +262,21 @@ def train(config: TrainerConfig):
 
     # Set up the data loader (Optionally, use a fake data loader for debugging)
     logger.info(f"Initializing data loader ({config.data})")
+    pack_sequences = ema is None or model_supports_sequence_packing(model)
     if config.data.fake:
-        dataloader = FakeDataLoader(config.data.fake, config.model.seq_len, parallel_dims.get_mesh("dp").size())
+        vocab_size = (
+            (getattr(model.config, "vocab_size", None) or model.config.text_config.vocab_size)
+            if ema is not None
+            else None
+        )
+        dataloader = FakeDataLoader(
+            config.data.fake,
+            config.model.seq_len,
+            parallel_dims.get_mesh("dp").size(),
+            pack_sequences=pack_sequences,
+            vocab_size=vocab_size,
+            completed_steps=progress.step - 1 if ema is not None else 0,
+        )
     else:
         dataloader = DataLoader(
             config.output_dir,
@@ -267,6 +286,7 @@ def train(config: TrainerConfig):
             config.model.cp,
             build_bin_cost(model.config),
             config.rollout_transport,
+            pack_sequences=pack_sequences,
         )
 
     token_exporter = setup_token_exporter(config, parallel_dims, world, logger)
@@ -309,7 +329,6 @@ def train(config: TrainerConfig):
             memory_profiler = MemoryProfiler(progress.step, config.memory_profiler_path)
 
         forward_backward_start_time = time.perf_counter()
-        seq_len = micro_batches[0]["input_ids"].shape[1]
 
         # Normalize each loss component by its own global (dp_cp) token count, so every rank
         # divides by the same denominator. With a per-rank denominator, ranks with fewer loss
@@ -317,8 +336,8 @@ def train(config: TrainerConfig):
         # FSDP's per-rank divide is undone after the microbatch loop via
         # fsdp_gradient_divide_factor. One batched collective keeps every rank issuing the same
         # op regardless of which components its samples carry.
-        rl_scale, ce_scale, ref_kl_scale = global_loss_scales(
-            micro_batches, device="cuda", group=parallel_dims.get_mesh("dp_cp").get_group()
+        (rl_scale, ce_scale, ref_kl_scale), num_tokens, token_pairs = global_policy_batch_counts(
+            micro_batches, device="cuda", group=parallel_dims.get_mesh("dp_cp").get_group(), cp_size=parallel_dims.cp
         )
 
         logger.debug(f"Starting forward and backward pass ({batch_size=})")
@@ -379,7 +398,7 @@ def train(config: TrainerConfig):
                 else None
             )
 
-            labels = shift_tensor_left(input_ids)
+            labels, temperatures = policy_prediction_targets(input_ids, micro_batch["temperatures"].to("cuda"))
 
             # VLM + CP is not supported: MRoPE requires global positions but CP shards the sequence
             if cp_enabled and mm_kwargs is not None:
@@ -417,27 +436,22 @@ def train(config: TrainerConfig):
                     )
                 set_lora_num_tokens(lora_num_tokens)
 
-            temperatures = micro_batch["temperatures"].to("cuda")
-
             # Shard temperatures for context parallelism if enabled
             if cp_enabled:
                 temperatures = shard_for_cp(temperatures, cp_rank=cp_rank, cp_world_size=cp_size)
 
+            ema_logprobs = None
             if ema is not None:
-                if ref_logprobs is not None:
-                    raise ValueError("EMA reference cannot overwrite another reference stream")
                 if mm_kwargs is not None or routed_experts is not None:
                     raise ValueError("EMA KL supports text-only inputs without router replay")
-                with torch.no_grad():
-                    reference_out = forward(
-                        ema.model,
-                        input_ids,
-                        forward_position_ids,
-                        labels=labels,
-                        temperature=temperatures,
-                        packing_metadata=packing_metadata,
-                    )
-                    ref_logprobs = shift_tensor_right(reference_out["logprobs"])
+                ema_logprobs = ema.score(
+                    input_ids,
+                    forward_position_ids,
+                    labels=labels,
+                    temperature=temperatures,
+                    packing_metadata=packing_metadata,
+                    expected_version=progress.step - 1,
+                )
 
             # Forward pass with per-token temperatures
             with maybe_record_function("forward"), maybe_activation_offloading(config.model.ac_offloading, model):
@@ -453,15 +467,7 @@ def train(config: TrainerConfig):
                     packing_metadata=packing_metadata,
                 )
 
-            if out.get("logprobs") is None:
-                # VanillaOutputLinear was used - need to compute logprobs externally with per-token temps
-                assert out.get("logits") is not None, "Logits must be provided to compute logprobs"
-                logits = out["logits"]
-                # Per-token temperature scaling: temperatures is [batch, seq], logits is [batch, seq, vocab]
-                scaled_logits = logits / temperatures.unsqueeze(-1)
-                out["logprobs"] = selective_log_softmax(scaled_logits, labels)
-                out["entropy"] = compute_entropy(scaled_logits)
-            # else: FusedOutputLinear was used - logprobs already computed with per-token temperatures
+            complete_token_scores(out, labels, temperatures, with_entropy=True)
 
             if cp_enabled:
                 out["logprobs"] = gather_for_cp(out["logprobs"], cp_group)
@@ -479,14 +485,15 @@ def train(config: TrainerConfig):
             # Compute loss
             sequence_lengths = micro_batch["sequence_lengths"]
             loss, loss_tensors = compute_loss(
-                trainer_logprobs=out["logprobs"].squeeze().split(sequence_lengths),
-                inference_logprobs=inference_logprobs.squeeze().split(sequence_lengths),
-                ref_logprobs=ref_logprobs.squeeze().split(sequence_lengths) if ref_logprobs is not None else None,
-                advantages=advantages.squeeze().split(sequence_lengths),
-                loss_mask=loss_mask.squeeze().split(sequence_lengths),
-                rl_weights=rl_weights.squeeze().split(sequence_lengths) if rl_weights is not None else None,
-                ce_weights=ce_weights.squeeze().split(sequence_lengths) if ce_weights is not None else None,
-                ref_kl_weights=ref_kl_weights.squeeze().split(sequence_lengths) if ref_kl_weights is not None else None,
+                trainer_logprobs=split_token_stream(out["logprobs"], sequence_lengths),
+                inference_logprobs=split_token_stream(inference_logprobs, sequence_lengths),
+                ref_logprobs=split_token_stream(ref_logprobs, sequence_lengths),
+                advantages=split_token_stream(advantages, sequence_lengths),
+                loss_mask=split_token_stream(loss_mask, sequence_lengths),
+                rl_weights=split_token_stream(rl_weights, sequence_lengths),
+                ce_weights=split_token_stream(ce_weights, sequence_lengths),
+                ref_kl_weights=split_token_stream(ref_kl_weights, sequence_lengths),
+                ema_ref_logprobs=split_token_stream(ema_logprobs, sequence_lengths),
                 rl_loss_fn=rl_loss_fn,
                 rl_scale=rl_scale,
                 ce_scale=ce_scale,
@@ -611,8 +618,6 @@ def train(config: TrainerConfig):
         # resume from the broadcast directory.
         if weight_broadcast is None:
             broadcast_weights_time = 0
-            if ema is not None:
-                ema.update(model, progress.step)
         else:
             nccl_broadcast_unused = (
                 config.weight_broadcast.type == "nccl"
@@ -622,8 +627,6 @@ def train(config: TrainerConfig):
             if not nccl_broadcast_unused:
                 broadcast_weights_start_time = time.perf_counter()
                 weight_broadcast.broadcast_weights(model, step=progress.step)
-                if ema is not None:
-                    ema.update(model, progress.step)
                 broadcast_weights_time = time.perf_counter() - broadcast_weights_start_time
                 # Clean up old broadcast directories (unless at ckpt interval if using filesystem weight broadcast)
                 if config.weight_broadcast.type == "filesystem":
@@ -635,9 +638,10 @@ def train(config: TrainerConfig):
                 for idx in multi_run_manager.used_idxs:
                     multi_run_manager.ready_to_update[idx] = False
 
+        if ema is not None:
+            ema.update(model, progress.step)
+
         # Include this completed step in the counters saved with its checkpoint.
-        num_local_tokens = seq_len * batch_size
-        num_tokens = parallel_dims.get_mesh("dp").size() * num_local_tokens
         progress.total_tokens += num_tokens
         progress.total_samples += batch_size
 
@@ -690,9 +694,9 @@ def train(config: TrainerConfig):
             tensor_stats["ema/last_publication"] = ema.last_publication
 
         # Compute step metrics
-        perf_counter = get_perf_counter(model, seq_len)
+        perf_counter = get_perf_counter(model, config.model.seq_len)
         throughput = perf_counter.get_step_tokens_per_second(num_tokens, forward_backward_time)
-        mfu = perf_counter.get_step_mfu(num_tokens, forward_backward_time)
+        mfu = perf_counter.get_step_mfu(num_tokens, forward_backward_time, attention_token_pairs=token_pairs)
         peak_memory = torch.cuda.max_memory_reserved() / 1024**3  # GiB
 
         # Log step metrics
@@ -826,6 +830,8 @@ def train(config: TrainerConfig):
         weight_ckpt_manager.maybe_clean()
 
     logger.info(f"Peak memory: {max(to_col_format(monitor.history)['perf/peak_memory']):.1f} GiB")
+    if ema is not None:
+        ema.close()
     logger.success("RL trainer finished!")
 
     # Stop metrics/health server if configured

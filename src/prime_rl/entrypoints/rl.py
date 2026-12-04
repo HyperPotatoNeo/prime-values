@@ -5,10 +5,13 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from subprocess import Popen
 from threading import Event, Thread
+from urllib.parse import urlparse
 
+import psutil
 import pynvml
 import tomli_w
 
@@ -30,6 +33,7 @@ from prime_rl.utils.process import (
     DEFAULT_COMMON_ENV_VARS,
     DEFAULT_INFERENCE_ENV_VARS,
     DEFAULT_TRAINER_ENV_VARS,
+    cleanup_process,
     cleanup_processes,
     cleanup_threads,
     monitor_process,
@@ -43,15 +47,95 @@ TRAINER_TOML = "trainer.toml"
 ORCHESTRATOR_TOML = "orchestrator.toml"
 INFERENCE_TOML = "inference.toml"
 VALUE_TOML = "value.toml"
+POLICY_RDZV_PORT = 29500
+EMA_RDZV_PORT = 29521
 
 
-def get_physical_gpu_ids() -> list[int]:
-    """Return physical GPU IDs visible to the launcher."""
+def get_physical_gpu_ids() -> list[int | str]:
+    """Keep the order of a whole-GPU ordinal or UUID mask when subdividing it."""
     raw_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if raw_visible is None:
         pynvml.nvmlInit()
-        return list(range(pynvml.nvmlDeviceGetCount()))
-    return [int(token.strip()) for token in raw_visible.split(",") if token.strip()]
+        try:
+            return list(range(pynvml.nvmlDeviceGetCount()))
+        finally:
+            pynvml.nvmlShutdown()
+    if not raw_visible.strip():
+        return []
+
+    tokens = [token.strip() for token in raw_visible.split(",")]
+    selectors: list[int | str] = []
+    if all(token.startswith("GPU-") for token in tokens):
+        for token in tokens:
+            try:
+                selector = f"GPU-{uuid.UUID(token[4:])}"
+            except ValueError as exc:
+                raise ValueError("CUDA_VISIBLE_DEVICES requires full GPU UUIDs") from exc
+            if selector.lower() != token.lower():
+                raise ValueError("CUDA_VISIBLE_DEVICES requires full GPU UUIDs")
+            selectors.append(selector)
+    else:
+        for token in tokens:
+            digits = token[1:] if token.startswith(("-", "+")) else token
+            if not digits.isascii() or not digits.isdecimal():
+                raise ValueError("CUDA_VISIBLE_DEVICES must list integer ordinals or full GPU UUIDs")
+            ordinal = int(token)
+            if ordinal < 0:
+                break
+            selectors.append(ordinal)
+    if len(selectors) != len(set(selectors)):
+        raise ValueError("CUDA_VISIBLE_DEVICES must identify distinct physical GPUs")
+    if not selectors:
+        return []
+
+    from torch.cuda import device_count
+
+    # CUDA stops at the first unavailable selector. Splitting the mask must not recover later devices.
+    return selectors[: device_count()]
+
+
+def _configured_ports(config: RLConfig) -> set[int]:
+    """Listeners in the resolved config that may start after ports are assigned."""
+    ports = {POLICY_RDZV_PORT, VALUE_TRAIN_RDZV_PORT}
+    for component in (config.trainer, config.orchestrator):
+        if component.weight_broadcast.type == "nccl":
+            ports.add(component.weight_broadcast.port)
+        transport = component.rollout_transport
+        if transport.type == "zmq":
+            ports.update(range(transport.port, transport.port + 3))
+    if config.trainer.metrics_server is not None:
+        ports.add(config.trainer.metrics_server.port)
+    if config.inference is not None:
+        ports.update((config.inference.server.port, config.inference.data_parallel_rpc_port))
+    if config.value_function is not None:
+        value = config.value_function
+        ports.update((value.transport.port, value.weight_broadcast.port, value.weight_broadcast.control_port))
+        ports.update(port for url in value.evaluator.base_url if (port := urlparse(url).port) is not None)
+    return ports
+
+
+def _cleanup_local_processes(processes: list[Popen], ema_process: Popen | None) -> None:
+    if ema_process is None or ema_process.poll() is not None:
+        cleanup_processes(processes)
+        return
+
+    # Let torchrun terminate its ranks. Keep their identities in case the supervisor exits first.
+    descendants = []
+    with suppress(psutil.NoSuchProcess):
+        descendants = psutil.Process(ema_process.pid).children(recursive=True)
+    ema_process.terminate()
+
+    try:
+        cleanup_processes(processes)
+        try:
+            ema_process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            cleanup_process(ema_process.pid, signal.SIGKILL)
+            ema_process.wait()
+    finally:
+        for descendant in descendants:
+            with suppress(psutil.NoSuchProcess):
+                descendant.kill()
 
 
 def write_config(config: RLConfig, output_dir: Path, exclude: set[str] | None = None) -> None:
@@ -111,10 +195,9 @@ def rl_local(config: RLConfig):
     gpu_offset += num_value_train_gpus
     num_value_eval_gpus = config.deployment.num_value_eval_gpus if config.value_function is not None else 0
     value_evaluator_local_gpu_ids = list(range(gpu_offset, gpu_offset + num_value_eval_gpus))
-
-    total_requested_gpus = (
-        num_infer_gpus + config.deployment.num_train_gpus + num_value_train_gpus + num_value_eval_gpus
-    )
+    gpu_offset += num_value_eval_gpus
+    total_requested_gpus = gpu_offset + config.deployment.num_ema_gpus
+    ema_local_gpu_ids = list(range(gpu_offset, total_requested_gpus))
     physical_gpu_ids = get_physical_gpu_ids()
     if total_requested_gpus > len(physical_gpu_ids):
         raise ValueError(
@@ -128,6 +211,17 @@ def rl_local(config: RLConfig):
     trainer_gpu_ids = [physical_gpu_mapping[local_gpu_id] for local_gpu_id in trainer_local_gpu_ids]
     value_trainer_gpu_ids = [physical_gpu_mapping[local_gpu_id] for local_gpu_id in value_trainer_local_gpu_ids]
     value_evaluator_gpu_ids = [physical_gpu_mapping[local_gpu_id] for local_gpu_id in value_evaluator_local_gpu_ids]
+    ema_gpu_ids = [physical_gpu_mapping[local_gpu_id] for local_gpu_id in ema_local_gpu_ids]
+
+    if ema_gpu_ids and isinstance(ema_gpu_ids[0], int):
+        default_order = config.env_vars.get("CUDA_DEVICE_ORDER", DEFAULT_COMMON_ENV_VARS["CUDA_DEVICE_ORDER"])
+        gpu_role_envs = [config.trainer.env_vars]
+        if config.inference is not None:
+            gpu_role_envs.append(config.inference.env_vars)
+        if config.value_function is not None:
+            gpu_role_envs.append(config.value_function.env_vars)
+        if len({env.get("CUDA_DEVICE_ORDER", default_order) for env in gpu_role_envs}) > 1:
+            raise ValueError("Dedicated EMA GPU ordinals require the same CUDA_DEVICE_ORDER in all local GPU roles")
 
     start_command = sys.argv
     logger.info("Starting RL run")
@@ -143,8 +237,6 @@ def rl_local(config: RLConfig):
 
     # Validate client port matches inference server port
     if config.inference is not None and not config.orchestrator.model.client.is_elastic:
-        from urllib.parse import urlparse
-
         base_url = config.orchestrator.model.client.base_url[0]
         parsed = urlparse(base_url)
         client_port = parsed.port
@@ -162,6 +254,7 @@ def rl_local(config: RLConfig):
 
     # Start processes
     processes: list[Popen] = []
+    ema_process = None
     monitor_threads: list[Thread] = []
     error_queue: list[Exception] = []
     stop_events: dict[str, Event] = {}
@@ -170,13 +263,22 @@ def rl_local(config: RLConfig):
 
     def sigterm_handler(signum, frame):
         logger.warning("Received SIGTERM, terminating all processes...")
-        cleanup_threads(monitor_threads)
-        cleanup_processes(processes)
         sys.exit(1)
 
-    signal.signal(signal.SIGTERM, sigterm_handler)
+    previous_sigterm = signal.signal(signal.SIGTERM, sigterm_handler)
 
     try:
+        from prime_rl.utils.utils import get_free_port
+
+        reserved_ports = _configured_ports(config) if ema_gpu_ids else set()
+
+        def next_local_port():
+            port = get_free_port()
+            while port in reserved_ports:
+                port = get_free_port()
+            reserved_ports.add(port)
+            return port
+
         # Optionally, start inference process
         if config.inference:
             inference_cmd = ["inference", "@", (config_dir / INFERENCE_TOML).as_posix()]
@@ -219,8 +321,6 @@ def rl_local(config: RLConfig):
             )
 
         if config.value_function is not None:
-            from urllib.parse import urlparse
-
             value_config_path = (config_dir / VALUE_TOML).as_posix()
             evaluator_assignments = (
                 zip(value_evaluator_gpu_ids, config.value_function.evaluator.base_url, strict=True)
@@ -267,12 +367,10 @@ def rl_local(config: RLConfig):
                 monitor_thread.start()
                 monitor_threads.append(monitor_thread)
 
-            from prime_rl.utils.utils import get_free_port
-
             value_trainer_cmd = [
                 "torchrun",
                 "--role=value-trainer",
-                f"--rdzv-endpoint=localhost:{get_free_port()}",
+                f"--rdzv-endpoint=localhost:{next_local_port()}",
                 f"--rdzv-id={uuid.uuid4().hex}",
                 f"--log-dir={log_dir / 'value_trainer' / 'torchrun'}",
                 f"--local-ranks-filter={','.join(map(str, config.value_function.log.ranks_filter))}",
@@ -361,91 +459,89 @@ def rl_local(config: RLConfig):
         monitor_thread.start()
         monitor_threads.append(monitor_thread)
 
-        # Start training process
-        from prime_rl.utils.utils import get_free_port
-
-        trainer_cmd = [
-            "torchrun",
-            "--role=trainer",
-            f"--rdzv-endpoint=localhost:{get_free_port()}",
-            f"--rdzv-id={uuid.uuid4().hex}",
-            # Pipe all logs to file, and only master rank logs to stdout
-            f"--log-dir={log_dir / 'trainer' / 'torchrun'}",
-            f"--local-ranks-filter={','.join(map(str, config.trainer.log.ranks_filter))}",
-            "--redirect=3",
-            "--tee=3",
-            f"--nproc-per-node={len(trainer_gpu_ids)}",
-            "-m",
-            "prime_rl.trainer.rl.train",
-            "@",
-            (config_dir / TRAINER_TOML).as_posix(),
-        ]
-        logger.info(f"Starting trainer on GPU(s) {' '.join(map(str, trainer_gpu_ids))}")
-        logger.debug(f"Training start command: {' '.join(trainer_cmd)}")
-        with open(log_dir / "trainer.log", "w") as log_file:
-            trainer_process = Popen(
-                trainer_cmd,
-                env={
-                    **os.environ,
-                    **DEFAULT_COMMON_ENV_VARS,
-                    **DEFAULT_TRAINER_ENV_VARS,
-                    "LOGURU_FORCE_COLORS": "1",
-                    "WANDB_PROGRAM": "uv run rl",
-                    "WANDB_ARGS": json.dumps(start_command),
-                    **config.env_vars,
-                    **config.trainer.env_vars,
-                    **wandb_shared_env,
-                    "WANDB_SHARED_LABEL": "trainer",
-                    "CUDA_VISIBLE_DEVICES": ",".join(map(str, trainer_gpu_ids)),
-                },
-                stdout=log_file,
-                stderr=log_file,
-            )
-        processes.append(trainer_process)
-
-        # Start monitoring thread
-        stop_event = Event()
-        stop_events["trainer"] = stop_event
-        monitor_thread = Thread(
-            target=monitor_process, args=(trainer_process, stop_event, error_queue, "trainer"), daemon=True
-        )
-        monitor_thread.start()
-        monitor_threads.append(monitor_thread)
+        roles = [("trainer", "prime_rl.trainer.rl.train", trainer_gpu_ids)]
+        ema_env = {}
+        if ema_gpu_ids:
+            ema_env = {
+                "PRIME_RL_EMA_ENDPOINT": f"127.0.0.1:{next_local_port()}",
+                "PRIME_RL_EMA_SESSION": uuid.uuid4().hex,
+            }
+            roles.append(("ema", "prime_rl.trainer.rl.ema_worker", ema_gpu_ids))
+        for role, module, gpu_ids in roles:
+            cmd = [
+                "torchrun",
+                f"--role={role}",
+                f"--rdzv-endpoint=localhost:{next_local_port()}",
+                f"--rdzv-id={uuid.uuid4().hex}",
+                f"--log-dir={log_dir / role / 'torchrun'}",
+                f"--local-ranks-filter={','.join(map(str, config.trainer.log.ranks_filter))}",
+                "--redirect=3",
+                "--tee=3",
+                f"--nproc-per-node={len(gpu_ids)}",
+                "-m",
+                module,
+                "@",
+                (config_dir / TRAINER_TOML).as_posix(),
+            ]
+            logger.info(f"Starting {role} on GPU(s) {' '.join(map(str, gpu_ids))}")
+            logger.debug(f"{role} start command: {' '.join(cmd)}")
+            with open(log_dir / f"{role}.log", "w") as log_file:
+                process = Popen(
+                    cmd,
+                    env={
+                        **os.environ,
+                        **DEFAULT_COMMON_ENV_VARS,
+                        **DEFAULT_TRAINER_ENV_VARS,
+                        "LOGURU_FORCE_COLORS": "1",
+                        "WANDB_PROGRAM": "uv run rl",
+                        "WANDB_ARGS": json.dumps(start_command),
+                        **config.env_vars,
+                        **config.trainer.env_vars,
+                        **wandb_shared_env,
+                        **ema_env,
+                        "WANDB_SHARED_LABEL": role,
+                        "CUDA_VISIBLE_DEVICES": ",".join(map(str, gpu_ids)),
+                    },
+                    stdout=log_file,
+                    stderr=log_file,
+                )
+            if role == "ema":
+                ema_process = process
+            else:
+                processes.append(process)
+            stop_event = Event()
+            stop_events[role] = stop_event
+            monitor_thread = Thread(target=monitor_process, args=(process, stop_event, error_queue, role), daemon=True)
+            monitor_thread.start()
+            monitor_threads.append(monitor_thread)
 
         # Monitor all processes for failures
         logger.success("Startup complete. Showing orchestrator logs...")
 
-        tail_process = Popen(
-            f"tail -F '{log_dir / 'orchestrator.log'}'",
-            shell=True,
-        )
+        tail_process = Popen(["tail", "-F", "--", str(log_dir / "orchestrator.log")])
         processes.append(tail_process)
 
         # Check for errors from monitor threads
-        while not (stop_events["orchestrator"].is_set() and stop_events["trainer"].is_set()):
+        while True:
             if error_queue:
-                error = error_queue[0]
-                logger.error(f"Error: {error}")
+                logger.error(f"Error: {error_queue[0]}")
                 logger.error("Terminating all processes...")
-                cleanup_threads(monitor_threads)
-                cleanup_processes(processes)
                 sys.exit(1)
-
-            # Small delay to avoid busy waiting
+            if stop_events["orchestrator"].is_set() and stop_events["trainer"].is_set():
+                break
             time.sleep(1)
 
-        # Check if any critical process failed
-        if orchestrator_process.returncode != 0:
-            logger.error(f"Orchestrator failed with exit code {orchestrator_process.returncode}")
-            cleanup_threads(monitor_threads)
-            cleanup_processes(processes)
+        # Each monitor records the exit code before setting its completion event.
+        if error_queue:
+            logger.error(f"Error: {error_queue[0]}")
             sys.exit(1)
-
-        if trainer_process.returncode != 0:
-            logger.error(f"Trainer failed with exit code {trainer_process.returncode}")
-            cleanup_threads(monitor_threads)
-            cleanup_processes(processes)
-            sys.exit(1)
+        if ema_process is not None:
+            try:
+                code = ema_process.wait(timeout=config.trainer.dist_timeout_seconds)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError("EMA scorer timed out after trainer shutdown") from exc
+            if code:
+                raise RuntimeError(f"EMA scorer failed with exit code {code}")
 
         logger.success("Training finished!")
 
@@ -457,21 +553,20 @@ def rl_local(config: RLConfig):
             if value_trainer_process.returncode != 0:
                 raise RuntimeError(f"Value trainer failed with exit code {value_trainer_process.returncode}")
 
-        # Cleanup threads and processes
-        cleanup_threads(monitor_threads)
-        cleanup_processes(processes)
-        run_done_file.unlink(missing_ok=True)
-
     except KeyboardInterrupt:
         logger.warning("Received interrupt signal, terminating all processes...")
-        cleanup_threads(monitor_threads)
-        cleanup_processes(processes)
         sys.exit(1)
     except Exception as e:
         logger.error(f"Error occurred: {e}")
-        cleanup_threads(monitor_threads)
-        cleanup_processes(processes)
         raise
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            _cleanup_local_processes(processes, ema_process)
+            cleanup_threads(monitor_threads)
+            run_done_file.unlink(missing_ok=True)
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def write_slurm_script(config: RLConfig, config_dir: Path, script_path: Path) -> None:
@@ -534,6 +629,16 @@ def write_slurm_script(config: RLConfig, config_dir: Path, script_path: Path) ->
         ),
         value_env_vars=value_env_vars,
     )
+    ema_template_vars = {}
+    if config.deployment.type == "multi_node":
+        ema_template_vars["num_ema_nodes"] = config.deployment.num_ema_nodes
+        if config.deployment.num_ema_nodes:
+            ports = _configured_ports(config)
+            ema_template_vars["ema_rdzv_port"] = EMA_RDZV_PORT
+            ema_template_vars["ema_transfer_port"] = next(
+                port for port in range(29520, 65536) if port not in ports and port != EMA_RDZV_PORT
+            )
+            ema_template_vars["ema_close_timeout"] = config.trainer.dist_timeout_seconds
 
     if config.deployment.type == "single_node":
         script = template.render(
@@ -581,6 +686,7 @@ def write_slurm_script(config: RLConfig, config_dir: Path, script_path: Path) ->
             ranks_filter=",".join(map(str, config.trainer.log.ranks_filter)),
             orchestrator_on_inference=config.deployment.orchestrator_on_inference,
             **value_template_vars,
+            **ema_template_vars,
         )
     else:
         script = template.render(
@@ -609,6 +715,7 @@ def write_slurm_script(config: RLConfig, config_dir: Path, script_path: Path) ->
             orchestrator_env_vars=orchestrator_env_vars,
             inference_env_vars=inference_env_vars,
             **value_template_vars,
+            **ema_template_vars,
         )
 
     script_path.parent.mkdir(parents=True, exist_ok=True)
@@ -694,6 +801,8 @@ def rl_slurm(config: RLConfig):
         )
 
     script_path = config.output_dir / RL_SBATCH
+    if config.trainer.dedicated_ema:
+        log_message += f"\n  EMA scorer:       tail -F {log_dir}/ema.log"
     write_slurm_script(config, config_dir, script_path)
     logger.info(f"Wrote SLURM script to {script_path}")
 

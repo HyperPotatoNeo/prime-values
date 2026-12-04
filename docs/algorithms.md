@@ -218,58 +218,66 @@ Set `[trainer.loss] type = "default"` and configure via the knobs above. The `ce
 
 ### REINFORCE and EMA KL
 
-`trainer.loss.type = "reinforce"` selects a token REINFORCE objective with detached
-importance weights: `-advantage * weight * policy_logprob`. `importance_cap`
-defaults to `2.0`; setting it to `"None"` disables importance weighting entirely.
-It does not change the default DPPO or IPO objectives.
-
-An optional EMA reference regularizes the RL component:
+The default policy loss and REINFORCE both accept an exponential moving average
+(EMA) reference. Keep the loss type for your run and add the following table to
+enable a KL coefficient of 0.01.
 
 ```toml
-[trainer.model]
-name = "Qwen/Qwen3-4B"
-impl = "custom"
-
-[trainer.loss]
-type = "reinforce"
-importance_cap = 2.0
-
 [trainer.loss.ema_kl]
 coefficient = 0.01
 decay = 0.95
 ```
 
-Omit `ema_kl`, set it to `"None"`, or set its `coefficient` to `0.0` to disable
-both the reference forward and its model allocation. `decay` defaults to `0.95`
-and must be in `[0, 1)`. The coefficient is nonnegative and defaults to zero.
+The coefficient defaults to zero. Omitting the table, setting `ema_kl = "None"`,
+or setting the coefficient to zero skips the reference allocation and forward.
+Decay defaults to 0.95 and must be in `[0, 1)`.
 
-For policy `p`, sampler `q`, and EMA reference `e`, the regularizer per sampled
-token is `(p/q) * (e/p - log(e/p) - 1)`. Its expectation under `q` is
-`KL(p || e)`. The sampler and reference are detached, but the policy importance
-ratio remains differentiable and **unclipped**, independently of `importance_cap`.
-The regularizer uses the same eligible RL tokens, weights, and denominator as
-the REINFORCE term, including eligible tokens with zero advantage. CE and
-reference-distillation components keep their existing definitions.
+For a sampled action, let `p`, `q` and `e` denote its probabilities under the
+live policy, sampler and EMA reference at the same history and temperature. Its
+penalty is `(p/q) * (e/p - log(e/p) - 1)`. When the recorded sampler covers the
+support of both policies, the expectation under `q` is `KL(p || e)`. Sampling
+filters can remove that support. The sampler and reference are frozen. The
+derivative with respect to the live log probability is `(p/q) * log(p/e)`.
 
-The reference starts from the BF16-rounded initial policy. After each successful
-weight publication, it updates as `e = decay * e + (1 - decay) * published_policy`.
-Accumulation uses the model's configured optimization dtype; buffers are copied.
-Fake-data training updates once per optimizer step. Skipped terminal NCCL
-publications do not update the reference. Reference forwards run in evaluation
-mode without gradients and use the policy's token temperatures and sequence
-packing. A resumed initial-weight synchronization does not advance the EMA.
+The trainer adds the penalty once per eligible RL action, multiplies by the KL
+coefficient and the action's RL weight, then divides by the global eligible
+RL action count. This includes zero-advantage actions and actions excluded
+from the policy-gradient term by DPPO. CE and external distillation retain
+their own score streams and denominators.
 
-Full trainer checkpoints include the reference weights, update count, last
-publication, and decay. Resume requires matching EMA state and decay; weight-only
-exports cannot resume that state. Metrics include `ema_kl`, `ema/updates`, and
-`ema/last_publication`.
+With `trainer.loss.type = "reinforce"`, the policy-gradient term is
+`-advantage * weight * policy_logprob`. Its detached importance weight is
+capped at `importance_cap` (default 2.0), or set to one by configuring the
+cap as `"None"`. The EMA penalty uses the uncapped ratio in either case.
 
-EMA KL currently supports the custom Qwen3-4B text model with a chunked LM head,
-one full-parameter run, CP=1, and unquantized BF16 weight publication. LoRA,
-multimodal inputs, router replay, expert parallelism, and a second reference
-log-probability stream are rejected. Budget for an additional sharded model and
-forward pass. GPU behavior on other architectures or parallel layouts is not
-established by this configuration.
+The reference scores the same text, positions, labels, and per-token temperatures
+as the policy. All microbatches of an optimizer step use the preceding reference in
+evaluation mode. After each optimizer step and any scheduled publication, the
+trainer updates `reference = decay * reference + (1 - decay) * policy`, including
+steps that skip publication. Policy parameters enter this calculation in serving
+precision (BF16 with model-specific FP32 exceptions). The arithmetic uses the
+reference parameter's dtype. Buffers are copied.
+
+**Placement.** By default the reference shares the trainer GPUs. For a dedicated
+scorer, set `deployment.num_ema_gpus` equal to `deployment.num_train_gpus` on a
+single node, or `deployment.num_ema_nodes` equal to `deployment.num_train_nodes`
+on multinode Slurm. For example, an eight-GPU node can allocate two trainer
+GPUs, two EMA GPUs and four inference GPUs. Each trainer rank sends packed
+inputs to its scorer and transfers its policy shard after an update. Full
+checkpoints temporarily stage the reference shard in host memory.
+
+Both placements support a single full-parameter text run, CP=1, EP=1 and
+unquantized BF16 publication, with dense or chunked output heads. LoRA, router
+replay and FP8 are unsupported. A separate teacher can supply distillation
+scores in the same batch.
+
+**Resume.** Full trainer checkpoints store the reference weights, buffers,
+update count, last update step and decay under `ema_reference`. Resume with
+the same decay in either placement. The first resumed batch uses the saved
+reference, including a reference whose last update preceded the checkpoint
+step. History-dependent, nonpersistent model caches, such as dynamic RoPE after a
+longer context, can affect scores after restart. Weight-only exports contain the policy. Metrics include `ema_kl`,
+`ema/updates` and `ema/last_publication` (the last EMA update step).
 
 ### Custom Loss
 

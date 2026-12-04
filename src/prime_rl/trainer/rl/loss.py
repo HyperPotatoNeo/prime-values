@@ -27,6 +27,7 @@ class LossInputs:
     advantages: Float[Tensor, " seq"]
     loss_mask: Bool[Tensor, " seq"]
     loss_weights: Float[Tensor, " seq"] | None = field(default=None)
+    ema_ref_logprobs: Float[Tensor, " seq"] | None = field(default=None)
 
 
 @dataclass
@@ -64,14 +65,33 @@ def compute_entropy(shifted_logits: Float[Tensor, "batch seq vocab"]) -> Float[T
     return entropy
 
 
-def shift_tensor_left(t: Float[Tensor, "batch seq"]) -> Float[Tensor, "batch seq"]:
-    """Shifts the tensor one token to the left.
+def complete_token_scores(
+    output: dict,
+    labels: Tensor,
+    temperatures: Tensor,
+    *,
+    with_entropy: bool,
+) -> None:
+    """Fill the same per-token scores for a dense head that a chunked head returns directly."""
+    if output.get("logprobs") is not None:
+        return
+    logits = output.get("logits")
+    if logits is None:
+        raise ValueError("The language-model head must return token log probabilities or logits")
+    scaled_logits = logits / temperatures.unsqueeze(-1)
+    output["logprobs"] = selective_log_softmax(scaled_logits, labels)
+    if with_entropy:
+        output["entropy"] = compute_entropy(scaled_logits)
 
-    Used to create labels from input_ids: labels[i] = input_ids[i+1].
-    The last position is padded with 0 (a valid token index) since this value
-    will be shifted off by shift_tensor_right and never used.
-    """
-    return torch.cat([t[:, 1:], torch.full((t.shape[0], 1), 0, device=t.device, dtype=t.dtype)], dim=1)
+
+def shift_tensor_left(t: Tensor, pad_value: float = 0) -> Tensor:
+    """Align token targets with their predicting rows and pad the unused final row."""
+    return torch.cat((t[:, 1:], t.new_full((t.size(0), 1), pad_value)), dim=1)
+
+
+def policy_prediction_targets(input_ids: Tensor, target_temperatures: Tensor) -> tuple[Tensor, Tensor]:
+    """Use the sampled target's temperature at the row that predicts it."""
+    return shift_tensor_left(input_ids), shift_tensor_left(target_temperatures, pad_value=1.0)
 
 
 def shift_tensor_right(t: Float[Tensor, "batch seq"], pad_value: float | None = None) -> Float[Tensor, "batch seq"]:
@@ -158,9 +178,21 @@ def default_loss_fn(inputs: LossInputs, loss_config: DefaultLossConfig) -> LossO
     in the upweight direction); for negative advantages, we mask tokens whose
     probability decreased too much (trust region violation in the downweight
     direction).
+
+    With ``loss_config.ema_kl`` enabled, ``beta * reverse_kl_under_sampler`` to
+    the trainer-resident EMA reference is added after these terms on every RL
+    token: same RL token weights, no advantage or pass-rate multiplier, no DPPO
+    mask and no importance cap. ``compute_loss`` normalizes the sum once by the
+    RL action count, as for the original terms.
     """
+    ema_kl = loss_config.resident_reference()
+    if ema_kl is not None and inputs.ema_ref_logprobs is None:
+        raise ValueError("EMA KL requires the trainer's resident EMA reference forward (ema_ref_logprobs)")
     mask = inputs.loss_mask
     trainer_logprobs = inputs.trainer_logprobs[mask]
+    if trainer_logprobs.numel() == 0:
+        # An empty RL sequence (including packer padding) has no trust-region observation.
+        return LossOutputs(loss=trainer_logprobs.sum(), metrics={})
     inference_logprobs = inputs.inference_logprobs[mask]
     advantages = inputs.advantages[mask]
     weights = inputs.loss_weights[mask] if inputs.loss_weights is not None else None
@@ -177,6 +209,9 @@ def default_loss_fn(inputs: LossInputs, loss_config: DefaultLossConfig) -> LossO
     loss = _weighted_sum(pg_loss, weights[pg_mask] if weights is not None else None)
     if loss_config.kl_tau:
         loss = loss + loss_config.kl_tau * _weighted_sum(log_importance_ratio.square(), weights)
+    if ema_kl is not None:
+        ema_kl_tokens = reverse_kl_under_sampler(trainer_logprobs, inputs.ema_ref_logprobs[mask], inference_logprobs)
+        loss = loss + ema_kl.coefficient * _weighted_sum(ema_kl_tokens, weights)
 
     with torch.no_grad():
         mismatch_kl = compute_mismatch_kl(log_importance_ratio)
@@ -191,6 +226,8 @@ def default_loss_fn(inputs: LossInputs, loss_config: DefaultLossConfig) -> LossO
             "masked_advantage_negative": _safe_mean(negative_advantages, is_masked),
             **_importance_ratio_metrics(log_importance_ratio, keep_mask),
         }
+        if ema_kl is not None:
+            metrics["ema_kl"] = ema_kl_tokens.detach()
     return LossOutputs(loss=loss, metrics=metrics)
 
 
@@ -280,19 +317,58 @@ def ce_loss_fn(inputs: LossInputs) -> LossOutputs:
     return LossOutputs(loss=loss, metrics=metrics)
 
 
-def reverse_kl_under_sampler(policy_logp: Tensor, reference_logp: Tensor, sampler_logp: Tensor) -> Tensor:
-    """Unclipped importance-corrected k3; expectation under q equals KL(p || e).
+@torch.compiler.allow_in_graph
+class _SampledReverseKL(torch.autograd.Function):
+    """Evaluate the nonnegative k3 statistic and its analytic policy derivative."""
 
-    q and e are fixed. Differentiating this expression gives the exact
-    reverse-KL gradient in expectation, including when q != p. Clipping the
-    importance ratio here would change the regularizer.
-    """
-    log_ratio = policy_logp - sampler_logp.detach()
-    ref_delta = reference_logp.detach() - policy_logp
-    ratio = torch.exp(log_ratio)
-    stable_near = ratio * (torch.expm1(ref_delta.clamp_max(20)) - ref_delta)
-    stable_far = torch.exp(reference_logp.detach() - sampler_logp.detach()) - ratio * (ref_delta + 1)
-    return torch.where(ref_delta > 20, stable_far, stable_near)
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(policy: Tensor, reference: Tensor, sampler: Tensor) -> Tensor:
+        delta = reference - policy
+        # Near equality expm1(d) - d starts at d²/2. Factor out d² before taking
+        # logs, so a small difference can offset even an unrepresentable p/q.
+        d = delta.clamp_max(1)
+        radius = 0.001 if d.dtype == torch.float64 else 0.05
+        small = d.clamp(-radius, radius)
+        series = 0.5 + small * (1 / 6 + small * (1 / 24 + small / 120))
+        log_k3 = torch.where(d.abs() < radius, 2 * d.abs().log() + series.log(), (d.expm1() - d).log())
+        # For a much likelier reference action, factor out e/q instead of p/q:
+        # (e/q) * (1 - (1 + d) exp(-d)). Neither branch exponentiates a raw ratio.
+        far = delta.clamp_min(1)
+        log_relative = torch.log1p(-(1 + far) * (-far).exp())
+        return torch.where(delta > 1, (reference - sampler) + log_relative, (policy - sampler) + log_k3).exp()
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.save_for_backward(*inputs)
+        ctx.save_for_forward(*inputs)
+
+    @staticmethod
+    def policy_derivative(policy, reference, sampler, tangent):
+        # d k3 / d log p = (p/q) log(p/e). Combine the magnitudes before
+        # exponentiating, including the incoming loss weight or batch reduction.
+        gap = policy - reference
+        gap_scale = torch.where(gap == 0, 1.0, gap.abs()).detach()
+        weight_scale = torch.where(tangent == 0, 1.0, tangent.abs()).detach()
+        exponent = policy - sampler + gap_scale.log() + weight_scale.log()
+        zero = (gap == 0) | (tangent == 0)
+        # A zero factor gives zero even when the unweighted ratio would overflow.
+        exponent = torch.where(zero, exponent.clamp_max(math.log(torch.finfo(exponent.dtype).max) - 1), exponent)
+        return (gap / gap_scale) * (tangent / weight_scale) * exponent.exp()
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _SampledReverseKL.policy_derivative(*ctx.saved_tensors, grad_output), None, None
+
+    @staticmethod
+    def jvp(ctx, policy_tangent, reference_tangent, sampler_tangent):
+        return _SampledReverseKL.policy_derivative(*ctx.saved_tensors, policy_tangent)
+
+
+def reverse_kl_under_sampler(policy_logp: Tensor, reference_logp: Tensor, sampler_logp: Tensor) -> Tensor:
+    """Importance-corrected k3, unbiased for KL(p || e) under a full-support sampler q."""
+    return _SampledReverseKL.apply(policy_logp, reference_logp.detach(), sampler_logp.detach())
 
 
 def reinforce_loss_fn(inputs: LossInputs, config: ReinforceLossConfig) -> LossOutputs:
@@ -306,11 +382,15 @@ def reinforce_loss_fn(inputs: LossInputs, config: ReinforceLossConfig) -> LossOu
         importance = torch.exp(torch.clamp_max(policy_logp.detach() - sampler_logp, math.log(config.importance_cap)))
     loss = -advantages * importance * policy_logp
     metrics = {"reinforce/importance_weight": importance.detach()}
-    if config.ema_kl is not None and config.ema_kl.coefficient:
-        if inputs.ref_logprobs is None:
+    ema_kl = config.resident_reference()
+    if ema_kl is not None:
+        # Legacy direct API: before the separate stream, the trainer passed the EMA forward as
+        # ref_logprobs. Prefer the explicit EMA stream when both are supplied.
+        reference = inputs.ema_ref_logprobs if inputs.ema_ref_logprobs is not None else inputs.ref_logprobs
+        if reference is None:
             raise ValueError("EMA KL requires the trainer's EMA reference forward")
-        kl = reverse_kl_under_sampler(policy_logp, inputs.ref_logprobs[mask], sampler_logp)
-        loss = loss + config.ema_kl.coefficient * kl
+        kl = reverse_kl_under_sampler(policy_logp, reference[mask], sampler_logp)
+        loss = loss + ema_kl.coefficient * kl
         metrics["ema_kl"] = kl.detach()
     if inputs.loss_weights is not None:
         loss = loss * inputs.loss_weights[mask]
@@ -345,6 +425,13 @@ def setup_rl_loss_fn(loss_config: LossConfig) -> LossFn:
     return rl_fn
 
 
+def split_token_stream(tokens: Tensor | None, sequence_lengths: list[int]) -> tuple[Tensor, ...] | None:
+    """Split a [1, tokens] policy stream into 1D examples, including single-token examples."""
+    if tokens is None:
+        return None
+    return tokens.squeeze(0).split(sequence_lengths)
+
+
 def compute_loss(
     trainer_logprobs: list[Float[Tensor, " seq_i"]],
     inference_logprobs: list[Float[Tensor, " seq_i"]],
@@ -358,6 +445,7 @@ def compute_loss(
     rl_scale: int,
     ce_scale: int,
     ref_kl_scale: int,
+    ema_ref_logprobs: list[Float[Tensor, " seq_i"]] | None = None,
 ) -> tuple[Float[Tensor, ""], dict[str, Any]]:
     """
     Compute loss for packed sequences (batch size = 1, multiple sequences packed along sequence dimension).
@@ -396,6 +484,8 @@ def compute_loss(
     all_metrics: dict[str, list[Tensor]] = {}
 
     n = len(trainer_logprobs)
+    if ema_ref_logprobs is None:
+        ema_ref_logprobs = [None] * n
     if ref_logprobs is None:
         ref_logprobs = [None] * n
     if rl_weights is None:
@@ -418,7 +508,7 @@ def compute_loss(
     rl_loss = sum(logprobs[:0].sum() for logprobs in trainer_logprobs)
     ce_loss = 0.0
     ref_kl_loss = 0.0
-    for t_logp, i_logp, ref_logp, adv, mask, rl_w, ce_w, ref_kl_w in zip(
+    for t_logp, i_logp, ref_logp, adv, mask, rl_w, ce_w, ref_kl_w, ema_logp in zip(
         trainer_logprobs,
         inference_logprobs,
         ref_logprobs,
@@ -427,6 +517,8 @@ def compute_loss(
         rl_weights,
         ce_weights,
         ref_kl_weights,
+        ema_ref_logprobs,
+        strict=True,
     ):
 
         def make_inputs(component_mask: Bool[Tensor, " seq"], weights: Float[Tensor, " seq"] | None) -> LossInputs:
@@ -437,6 +529,7 @@ def compute_loss(
                 advantages=adv,
                 loss_mask=component_mask,
                 loss_weights=weights,
+                ema_ref_logprobs=ema_logp,
             )
 
         if rl_w is None:

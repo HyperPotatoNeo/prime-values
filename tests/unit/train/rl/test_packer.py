@@ -1,4 +1,6 @@
+import math
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Generator
 
 import pytest
@@ -8,6 +10,8 @@ import torch.distributed as dist
 
 import prime_rl.trainer.runs as runs
 from prime_rl.configs.shared import FileSystemTransportConfig
+from prime_rl.configs.trainer import FakeDataLoaderConfig
+from prime_rl.trainer.rl.data import FakeDataLoader
 from prime_rl.trainer.rl.packer import MultiPacker
 from prime_rl.trainer.runs import setup_multi_run_manager
 from prime_rl.trainer.utils import build_bin_cost
@@ -114,3 +118,26 @@ def test_packer_progress_updates_once_per_run(tmp_path: Path, monkeypatch: pytes
     micro_batch = sender.sent[0][0][0]
     assert micro_batch.run_id == "run_test123"
     assert micro_batch.run_step == 1
+
+
+@pytest.mark.parametrize("pack_sequences", [False, True])
+def test_ema_fake_records_and_resume(pack_sequences, monkeypatch):
+    monkeypatch.setattr("prime_rl.trainer.rl.data.get_world", lambda: SimpleNamespace(world_size=4, rank=2))
+    monkeypatch.setattr("prime_rl.trainer.rl.data.get_multi_run_manager", lambda: SimpleNamespace(max_runs=1))
+    config = FakeDataLoaderConfig(generate_samples=True)
+    kwargs = dict(seq_len=7, dp_world_size=4, pack_sequences=pack_sequences, vocab_size=5)
+    loader = FakeDataLoader(config, **kwargs)
+    (first,) = loader.get_batch()
+    assert first["input_ids"].max() < 5
+    assert torch.equal(first["loss_mask"], first["position_ids"] != 0)
+    assert first["loss_mask"].any()
+    assert len(first["sequence_lengths"]) == (4 if pack_sequences else 1)
+    torch.testing.assert_close(first["inference_logprobs"], torch.full((1, 7), -math.log(5)))
+    (second,) = loader.get_batch()
+    (resumed,) = FakeDataLoader(config, **kwargs, completed_steps=1).get_batch()
+    for key in ("input_ids", "advantages", "loss_mask"):
+        assert torch.equal(resumed[key], second[key])
+    with pytest.raises(ValueError, match="divisible"):
+        FakeDataLoader(FakeDataLoaderConfig(batch_size=3), **kwargs)
+    with pytest.raises(ValueError, match="at least two tokens"):
+        FakeDataLoader(config, **{**kwargs, "seq_len": 1})

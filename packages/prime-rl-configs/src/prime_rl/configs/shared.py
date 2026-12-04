@@ -12,6 +12,8 @@ from prime_rl.utils.config import BaseConfig
 PROTECTED_ENV_VARS = frozenset(
     {
         "CUDA_VISIBLE_DEVICES",
+        "PRIME_RL_EMA_ENDPOINT",
+        "PRIME_RL_EMA_SESSION",
         "PRIME_RL_RUN_DONE_FILE",
         "VALUE_EVALUATOR_PORT",
         "VALUE_TRAIN_MASTER",

@@ -225,11 +225,13 @@ Use `mismatch_kl_by_sampled_age` to inspect whether mismatch is concentrated in 
 
 ### EMA KL regularization
 
-For matched REINFORCE/TIS with an EMA reference, use `trainer.loss.type = "reinforce"`
-and `trainer.loss.ema_kl.coefficient > 0`; `decay` defaults to `0.95`. Omit the table
-or set the coefficient to zero to disable both EMA allocation and the regularizer.
-Use custom Qwen3-4B, full-parameter single-run training, CP=1, the chunked LM head,
-and unquantized BF16 weight publication. Do not combine it with an external
-reference stream. Preserve `optimization_dtype` and `reduce_dtype`. Full trainer
-checkpoints must include the matching EMA state and decay to resume. See
-`docs/algorithms.md` for objective, publication cadence, and supported limits.
+For either the default RL loss or REINFORCE, set `trainer.loss.ema_kl.coefficient`
+to a positive value to enable EMA KL. The coefficient defaults to zero and
+`decay` defaults to 0.95. Budget for a sharded reference on the trainer GPUs,
+or assign an equally wide dedicated scorer using `deployment.num_ema_gpus`
+(single node) or `deployment.num_ema_nodes` (multinode Slurm). Use a single
+full-parameter text run, CP=1, EP=1, router replay off, and unquantized BF16
+publication. The reference updates after every optimizer step. Full trainer
+checkpoints can resume in either placement with the same decay. An external
+distillation teacher can score the same batch. See `docs/algorithms.md` for
+the objective, placement costs and resume behavior.

@@ -352,6 +352,13 @@ class NemotronHPreTrainedModel(PreTrainedModelPrimeRL):
             module.init_weights(std)
 
     @classmethod
+    def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
+        # Upstream NemotronH rule under this fork's names, served as `backbone.layers.N.mixer.{A_log,D}` and
+        # `mixer.gate.e_score_correction_bias`. It follows the serving runtime, not the source header:
+        # Super-120B-BF16 ships A_log and D in BF16, the router bias in F32.
+        return name.endswith(("mamba.A_log", "mamba.D", "mlp.router.e_score_correction_bias"))
+
+    @classmethod
     def is_hf_state_dict(cls, state_dict: dict[str, Tensor]) -> bool:
         return any("mixer." in name for name in state_dict) or any("backbone." in name for name in state_dict)
 

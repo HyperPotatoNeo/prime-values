@@ -410,7 +410,24 @@ class CheckpointConfig(BaseConfig):
     """Skip loading the optimizer state from checkpoint."""
 
 
-class DefaultLossConfig(BaseConfig):
+class EMAKLConfig(BaseConfig):
+    """Reverse-KL regularization against an EMA of published policy weights."""
+
+    coefficient: float = Field(0.0, ge=0, allow_inf_nan=False)
+    """KL coefficient. Zero disables both the regularizer and the reference model."""
+
+    decay: float = Field(0.95, ge=0, lt=1, allow_inf_nan=False)
+    """EMA update: ``reference = decay * reference + (1 - decay) * published_policy``."""
+
+
+class ResidentEMAKLOwner:
+    ema_kl: EMAKLConfig | None
+
+    def resident_reference(self) -> EMAKLConfig | None:
+        return self.ema_kl if self.ema_kl is not None and self.ema_kl.coefficient else None
+
+
+class DefaultLossConfig(BaseConfig, ResidentEMAKLOwner):
     type: Literal["default"] = "default"
 
     dppo_mask_low: float = Field(0.2, ge=0)
@@ -425,6 +442,9 @@ class DefaultLossConfig(BaseConfig):
     kl_tau: float = Field(1e-3, ge=0)
     """Temperature for the KL term."""
 
+    ema_kl: EMAKLConfig | None = Field(None, exclude_if=lambda value: value is None)
+    """Optional reverse KL against the moving reference on eligible RL tokens."""
+
 
 class IPOLossConfig(BaseConfig):
     type: Literal["ipo"] = "ipo"
@@ -438,17 +458,7 @@ class IPOLossConfig(BaseConfig):
     """Temperature for the KL term."""
 
 
-class EMAKLConfig(BaseConfig):
-    """Reverse-KL regularization against an EMA of published policy weights."""
-
-    coefficient: float = Field(0.0, ge=0, allow_inf_nan=False)
-    """KL coefficient. Zero disables both the regularizer and the reference model."""
-
-    decay: float = Field(0.95, ge=0, lt=1, allow_inf_nan=False)
-    """EMA update: ``reference = decay * reference + (1 - decay) * published_policy``."""
-
-
-class ReinforceLossConfig(BaseConfig):
+class ReinforceLossConfig(BaseConfig, ResidentEMAKLOwner):
     """REINFORCE with detached, optionally truncated importance weights."""
 
     type: Literal["reinforce"] = "reinforce"
@@ -476,8 +486,8 @@ LossConfig: TypeAlias = Annotated[
 
 
 class FakeDataLoaderConfig(BaseConfig):
-    batch_size: int = Field(2, ge=1)
-    """Batch size of the fake data loader."""
+    batch_size: int | None = Field(None, ge=1)
+    """Global fake batch size. Defaults to 2, or at least one sample per data rank for EMA."""
 
     generate_samples: bool = False
     """Generate separate samples and pack them into a single micro-batch instead of using random tensors."""
@@ -578,6 +588,9 @@ class TrainerConfig(BaseConfig):
     trace_path: Path | None = None
     """Path to write the PyTorch profiler trace to."""
 
+    dedicated_ema: bool = Field(False, exclude_if=lambda value: not value)
+    """Score and update the EMA on a dedicated group. Resolved from the parent deployment allocation."""
+
     dist_timeout_seconds: int = 3600
     """Timeout in seconds for torch distributed ops."""
 
@@ -598,17 +611,19 @@ class TrainerConfig(BaseConfig):
 
     @model_validator(mode="after")
     def validate_ema_kl(self):
-        ema_kl = self.loss.ema_kl if isinstance(self.loss, ReinforceLossConfig) else None
-        if ema_kl is None or ema_kl.coefficient == 0:
+        # Capability restrictions only; the model family and implementation are not restricted.
+        if not isinstance(self.loss, ResidentEMAKLOwner) or self.loss.resident_reference() is None:
+            if self.dedicated_ema:
+                raise ValueError("dedicated EMA requires an active trainer.loss.ema_kl coefficient")
             return self
-        if self.max_concurrent_runs != 1 or self.model.lora is not None or self.model.cp != 1:
-            raise ValueError("EMA KL requires one full-parameter run with CP=1")
-        if self.model.impl != "custom" or "Qwen3-4B" not in self.model.name or self.model.vlm is not None:
-            raise ValueError("EMA KL supports the custom Qwen3-4B text model")
+        if self.max_concurrent_runs != 1 or self.model.lora is not None:
+            raise ValueError("EMA KL requires one full-parameter run")
+        if self.model.cp != 1:
+            raise ValueError("EMA KL requires CP=1 because reference scores must be shifted across the full sequence")
+        if self.model.vlm is not None:
+            raise ValueError("EMA KL supports text-only models")
         if self.model.ep not in (1, "auto") or self.enable_router_replay:
             raise ValueError("EMA KL does not support expert parallelism or router replay")
-        if self.model.fused_lm_head_token_chunk_size == "disabled":
-            raise ValueError("EMA KL requires the chunked LM head")
         if self.model.fp8 or (
             self.weight_broadcast.type == "nccl" and self.weight_broadcast.quantize_in_weight_transfer
         ):
