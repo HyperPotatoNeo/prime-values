@@ -152,6 +152,7 @@ def test_native_default_client_uses_effective_listener():
     config = RLConfig.model_validate(raw)
     assert config.orchestrator.model.client.base_url == ["https://[::1]:8443/v1"]
     assert launcher._local_native_vllm_urls(config) == "https://[::1]:8443/v1"
+    assert 8443 in launcher._configured_ports(config)
 
 
 def test_ambiguous_localhost_does_not_attest_a_single_family_listener(monkeypatch):
@@ -268,7 +269,7 @@ def test_slurm_inference_layouts_keep_ema_nodes(inference_mode, nodes, tmp_path)
     subprocess.run(["bash", "-n"], input=worker, text=True, check=True)
 
 
-@pytest.mark.parametrize("override", ["global", "prefill", "decode", "env", "router", "pre_run"])
+@pytest.mark.parametrize("override", ["global", "prefill", "decode", "env", "config_dir", "router", "pre_run"])
 def test_slurm_unverified_backend_wiring_disables_native_marker(override, tmp_path):
     raw = request("multi_node", 2, 2)
     raw["weight_broadcast"] = {"type": "nccl"}
@@ -281,6 +282,8 @@ def test_slurm_unverified_backend_wiring_disables_native_marker(override, tmp_pa
         raw["inference"]["deployment"]["decode_vllm_overrides"] = {"ssl_keyfile": "key", "ssl_certfile": "cert"}
     elif override == "env":
         raw["inference"]["deployment"]["decode_env_vars"] = {"PORT": "9001"}
+    elif override == "config_dir":
+        raw["inference"]["env_vars"] = {"CONFIG_DIR": "/custom-inference"}
     elif override == "router":
         raw["inference"]["deployment"]["router"] = {"type": "llm-d"}
     else:

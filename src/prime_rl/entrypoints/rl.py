@@ -69,6 +69,7 @@ SLURM_ROUTER_WIRING = frozenset(
         "RANK_IN_REPLICA",
         "INFERENCE_DP_LOCAL",
         "HOSTNAMES_STR",
+        "CONFIG_DIR",
         "CONFIG_PATH",
     }
 )
@@ -130,6 +131,8 @@ def _configured_ports(config: RLConfig) -> set[int]:
         ports.add(config.trainer.metrics_server.port)
     if config.inference is not None:
         ports.update((config.inference.server.port, config.inference.data_parallel_rpc_port))
+        if (listener := config.inference.vllm_tcp_listener) is not None:
+            ports.add(listener[2])
     if config.value_function is not None:
         value = config.value_function
         ports.update((value.transport.port, value.weight_broadcast.port, value.weight_broadcast.control_port))
