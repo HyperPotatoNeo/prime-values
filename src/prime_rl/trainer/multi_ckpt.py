@@ -4,10 +4,13 @@ MultiCheckpointManager owns per-run CheckpointManagers and AppStates,
 each saving to its own run directory.
 """
 
+import os
 import shutil
-from dataclasses import asdict
+import zipfile
 from pathlib import Path
+from pickle import UnpicklingError
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import torch
 import torch.distributed as dist
@@ -15,14 +18,101 @@ from torch.distributed.checkpoint.stateful import Stateful
 
 from prime_rl.configs.trainer import CheckpointConfig
 from prime_rl.trainer.ckpt import CheckpointManager
-from prime_rl.trainer.runs import Progress, get_multi_run_manager
+from prime_rl.trainer.gradient_checkpoint import (
+    UNRECORDED_CLIPPING,
+    check_gradient_clipping_record,
+    encode_gradient_clipping,
+)
+from prime_rl.trainer.runs import AdapterAdmission, Progress, control_revision, get_multi_run_manager
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.pathing import get_stable_ckpt_steps
+from prime_rl.utils.pathing import (
+    adapter_checkpoint_lock,
+    adapter_resume_step,
+    archive_adapter_trainer_files,
+    archive_pending_adapter_writes,
+    check_checkpoint_attempt,
+    get_committed_adapter_steps,
+    guard_unmanaged_paths,
+    open_adapter_lease,
+    require_live_adapter_orchestrator,
+    write_shared_checkpoint_file,
+)
 
 if TYPE_CHECKING:
     from prime_rl.trainer.optim import MultiLoRAOptimizer
     from prime_rl.trainer.scheduler import MultiLoRAScheduler
+
+
+def validate_adapter_parameters(saved, current):
+    if not isinstance(saved, dict) or saved.keys() != current.keys():
+        raise ValueError("Saved adapter parameters differ from this run's parameters")
+    for name, value in saved.items():
+        if not isinstance(value, torch.Tensor) or value.shape != current[name].shape:
+            raise ValueError(f"Saved adapter parameter {name} has an incompatible shape")
+
+
+def validate_adapter_checkpoint(rank_file, current):
+    """Check rank zero's tensor metadata before a tenant can enter a mixed batch."""
+    try:
+        state = torch.load(rank_file, weights_only=False, map_location="meta", mmap=zipfile.is_zipfile(rank_file))
+        if not isinstance(state, dict) or not {"model", "optimizer", "scheduler"} <= state.keys():
+            raise ValueError("Saved adapter lacks its model, optimizer or scheduler state")
+        validate_adapter_parameters(state["model"], current)
+    except (RuntimeError, EOFError, UnpicklingError, TypeError, AttributeError, KeyError, IndexError) as error:
+        raise ValueError(f"Unreadable adapter checkpoint at {rank_file}: {error}") from error
+
+
+def admit_adapter_checkpoint(run_dir: Path, config, world_size: int, parameters, revision=None):
+    """Rank zero claims a tenant before any of its rows can enter the shared packer."""
+    if config.attempt_id is None:
+        raise ValueError(
+            "Shared adapter checkpoints require a matching orchestrator and trainer. "
+            "Restart the orchestrator with the current runtime and shared adapter checkpointing enabled."
+        )
+    guard_unmanaged_paths(run_dir)
+    with adapter_checkpoint_lock(run_dir) as lock:
+        if lock is None:
+            raise BlockingIOError(f"Waiting for the shared orchestrator registration at {run_dir}")
+        check_checkpoint_attempt(lock, config.attempt_id)
+        if (run_dir / "control/evicted.txt").is_file():
+            raise ValueError(f"Adapter tenant was evicted at {run_dir}")
+        if revision is not None and control_revision(run_dir / "control/orch.toml") != revision:
+            raise BlockingIOError(f"Orchestrator changed during admission at {run_dir}")
+        require_live_adapter_orchestrator(run_dir)
+        lease = open_adapter_lease(run_dir)
+        try:
+            lease.seek(0)
+            if lease.read(33) == config.attempt_id.encode():
+                raise ValueError(
+                    "The previous shared trainer already admitted this live orchestrator. "
+                    "Stop the producer and resume its last joint STABLE cut in a fresh run_<id>, "
+                    "or stop both roles and clean the exchange for coordinated in-place recovery."
+                )
+            root = run_dir / "checkpoints"
+            root.mkdir(exist_ok=True)
+            steps = get_committed_adapter_steps(root)
+            selector = config.resume_step
+            step = adapter_resume_step(root, steps, -1 if selector is None else selector, world_size)
+            if step is not None:
+                if selector is None:
+                    raise ValueError(
+                        "Fresh adapter would reuse a committed checkpoint. Stop both roles and request "
+                        "ckpt.resume_step = -1 for coordinated recovery, or use a fresh run_<id>."
+                    )
+                validate_adapter_checkpoint(root / f"step_{step}/trainer/rank_0.pt", parameters)
+            archive_pending_adapter_writes(root, step)
+            config.resume_step = step
+            admission = AdapterAdmission(tuple(steps), uuid4().hex, revision)
+            lease.seek(0)
+            lease.truncate()
+            lease.write(config.attempt_id.encode())
+            lease.flush()
+            os.fsync(lease.fileno())
+        except BaseException:
+            lease.close()
+            raise
+        return lease, admission
 
 
 class RunState(Stateful):
@@ -43,7 +133,7 @@ class RunState(Stateful):
     def state_dict(self) -> dict[str, Any]:
         state = {
             "model": self.model_state_dict,
-            "progress": asdict(self.progress),
+            "progress": self.progress.checkpoint_fields(),
         }
         if self.optimizer is not None:
             state["optimizer"] = self.optimizer.state_dict()
@@ -54,14 +144,14 @@ class RunState(Stateful):
     @torch.no_grad()
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         # Load adapter weights
+        validate_adapter_parameters(state_dict["model"], self.model_state_dict)
         for key, value in state_dict["model"].items():
-            if key in self.model_state_dict:
-                self.model_state_dict[key].copy_(value)
+            self.model_state_dict[key].copy_(value)
         # Load optimizer
-        if "optimizer" in state_dict and self.optimizer is not None:
+        if self.optimizer is not None:
             self.optimizer.load_state_dict(state_dict["optimizer"])
         # Load scheduler
-        if "scheduler" in state_dict and self.scheduler is not None:
+        if self.scheduler is not None:
             self.scheduler.load_state_dict(state_dict["scheduler"])
         # Don't load progress because it resets packers count
         # There will be a step issue if we load progress
@@ -70,8 +160,11 @@ class RunState(Stateful):
 class MultiCheckpointManager:
     """Owns per-run CheckpointManagers and AppStates."""
 
-    def __init__(self, output_dir: Path):
+    gradient_clipping: tuple[str, float | None] | None = None
+
+    def __init__(self, output_dir: Path, *, gradient_clipping: tuple[str, float | None] | None = None):
         self.output_dir = output_dir
+        self.gradient_clipping = gradient_clipping
         self.multi_run_manager = get_multi_run_manager()
         self.world = get_world()
         self.logger = get_logger()
@@ -96,8 +189,11 @@ class MultiCheckpointManager:
             keep_interval=ckpt_config.keep_interval,
         )
         run_dir = self.multi_run_manager.get_run_dir(idx)
-        manager = CheckpointManager(run_dir, config)
-        self.managers[idx] = manager
+        # Admission already owns the lease and validated this history on master.
+        admission = self.multi_run_manager.adapter_admissions[idx]
+        manager = CheckpointManager(run_dir, config, ckpt_steps=list(admission.steps))
+        manager.adapter_staging_id = admission.staging_id
+        manager.last_adapter_step = max(admission.steps, default=0)
         return manager
 
     def _should_save(self, idx: int, step: int) -> bool:
@@ -107,8 +203,9 @@ class MultiCheckpointManager:
             return False
         if step <= 0 or step % ckpt_config.interval != 0:
             return False
-        # Check if already saved this step
-        return step not in self.managers[idx].ckpt_steps
+        # An idle tenant must take the same collective path on every rank even
+        # when rank zero already retired its most recent checkpoint from disk.
+        return step > self.managers[idx].last_adapter_step
 
     def save(
         self,
@@ -124,7 +221,12 @@ class MultiCheckpointManager:
 
             manager = self.managers[idx]
 
-            # We have a very wide try-except because we dont want to crash the trainer over one run having issues
+            # One writer directory per trainer admission. Incomplete shards and
+            # copied weights never replace active payloads during the collective.
+            directory = manager.get_ckpt_path(step).parent
+            run_dir = self.multi_run_manager.get_run_dir(idx)
+            staging = directory.parent / f".trainer-{manager.adapter_staging_id}-{step}"
+            failure = None
             try:
                 model_state_dict = {
                     k: v.data.detach().clone() for k, v in self.multi_run_manager.get_named_parameters_for_run(idx)
@@ -135,46 +237,87 @@ class MultiCheckpointManager:
                     scheduler.schedulers[idx],
                     self.multi_run_manager.progress[idx],
                 )
-                ckpt_path = manager.get_ckpt_path(step)
-                ckpt_path.mkdir(parents=True, exist_ok=True)
-                self.logger.info(
-                    f"Saving checkpoint for run {idx} at step {step} to {ckpt_path / f'rank_{self.world.rank}.pt'}"
-                )
-                torch.save(run_state.state_dict(), ckpt_path / f"rank_{self.world.rank}.pt")
-
-                # Copy broadcast folder to checkpoint
-                # This way, we only need to save the checkpoint folder
+                state = run_state.state_dict()
+                if self.gradient_clipping is not None:
+                    state["gradient_clipping"] = encode_gradient_clipping(*self.gradient_clipping)
+                staging.mkdir(exist_ok=True)
+                shards = staging / "trainer"
+                shards.mkdir(exist_ok=True)
+                with (shards / f"rank_{self.world.rank}.pt").open("wb") as stream:
+                    torch.save(state, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 if self.world.is_master:
-                    run_dir = self.multi_run_manager.get_run_dir(idx)
-                    broadcast_src = run_dir / "broadcasts" / f"step_{step}"
-                    weight_dst = run_dir / "checkpoints" / f"step_{step}" / "weight"
-                    try:
-                        shutil.copytree(broadcast_src, weight_dst)
-                    except FileNotFoundError:
-                        self.logger.error(
-                            f"Broadcast folder not found for run {idx} at step {step}. Looking for it in {broadcast_src}"
-                        )
-                dist.barrier()
-                manager.mark_stable(step)
-                manager.ckpt_steps.append(step)
-            except FileNotFoundError:
-                self.logger.warning(f"Run {idx} deleted during checkpoint, skipping")
-            except Exception as e:
-                self.logger.error(f"Error checkpointing run {idx}: {e}")
-            dist.barrier()
-            # If the run is deleted, remove the run directory
-            # This is avoid the creation of zombie runs when the directory is deleted while we are checkpointing which recreates the directory
-            # Ideally we move this to discover but lets have here for now
-            if (
-                self.multi_run_manager.get_orchestrator_config(self.multi_run_manager.idx_2_id[idx]) is None
-                and self.world.is_master
-            ):
+                    shutil.copytree(run_dir / "broadcasts" / f"step_{step}", staging / "weight")
+            except Exception as error:
+                failure = f"rank {self.world.rank}: {type(error).__name__}: {error}"
+            failures = [failure]
+            if self.world.world_size > 1:
+                failures = [None] * self.world.world_size
+                dist.all_gather_object(failures, failure)
+
+            result = [next((error for error in failures if error), None)]
+            if self.world.is_master:
                 try:
-                    self.logger.warning(f"Run {idx} deleted during checkpoint, removing run directory")
-                    shutil.rmtree(self.multi_run_manager.get_run_dir(idx))
-                except Exception as e:
-                    self.logger.error(f"Error removing run directory for run {idx}: {e}")
-        dist.barrier()
+                    if result[0] is None:
+                        from prime_rl.orchestrator.ckpt import publish_adapter_if_complete
+
+                        attempt_id = self.multi_run_manager.config[idx].ckpt.attempt_id
+                        with adapter_checkpoint_lock(run_dir, read_only=True, timeout=2) as lock:
+                            check_checkpoint_attempt(lock, attempt_id)
+                            if (run_dir / "control/evicted.txt").is_file():
+                                raise RuntimeError(f"Adapter tenant is no longer active at {run_dir}")
+                            revision = self.multi_run_manager.adapter_admissions[idx].control_revision
+                            if revision is not None and revision != control_revision(run_dir / "control/orch.toml"):
+                                raise RuntimeError(
+                                    f"Adapter discovery changed before checkpoint publication at {run_dir}"
+                                )
+                            ready = directory / "trainer/READY"
+                            if not ready.is_file() or ready.read_text() != attempt_id:
+                                if (directory / "STABLE").is_file():
+                                    raise RuntimeError(f"Another checkpoint was already published at {directory}")
+                                directory.mkdir(exist_ok=True)
+                                archive_adapter_trainer_files(directory, uuid4().hex)
+                                (staging / "trainer").rename(directory / "trainer")
+                                (staging / "weight").rename(directory / "weight")
+                                write_shared_checkpoint_file(ready, attempt_id.encode())
+                            publish_adapter_if_complete(directory, step, attempt_id)
+                except TimeoutError as error:
+                    result[0] = f"{error}. Stop this tenant and resume its last joint STABLE cut in a fresh run_<id>."
+                    try:
+                        self.multi_run_manager.evict_run(idx, result[0])
+                    except OSError as eviction_error:
+                        self.logger.error(f"Could not persist checkpoint failure for {run_dir}: {eviction_error}")
+                except Exception as error:
+                    result[0] = f"{type(error).__name__}: {error}"
+                finally:
+                    shutil.rmtree(staging, ignore_errors=True)
+            if self.world.world_size > 1:
+                dist.broadcast_object_list(result, src=0)
+            if result[0] is None:
+                manager.last_adapter_step = step
+                if self.world.is_master:
+                    manager.ckpt_steps.append(step)
+                if self.world.is_master and (manager.config.keep_last or manager.config.keep_interval):
+                    retired = []
+
+                    def retire(path):
+                        destination = path.with_name(f".retired-{uuid4().hex}")
+                        path.rename(destination)
+                        retired.append(destination)
+
+                    try:
+                        with adapter_checkpoint_lock(run_dir) as lock:
+                            if lock is not None:
+                                check_checkpoint_attempt(lock, self.multi_run_manager.config[idx].ckpt.attempt_id)
+                                manager.maybe_clean(stable_only=True, retire=retire)
+                    except Exception as error:
+                        self.logger.warning(f"Could not retain adapter checkpoints for {run_dir}: {error}")
+                    finally:
+                        for path in retired:
+                            shutil.rmtree(path, ignore_errors=True)
+            else:
+                self.logger.error(f"Could not save adapter checkpoint {run_dir} at step {step}: {result[0]}")
 
     def load_run(
         self,
@@ -190,15 +333,10 @@ class MultiCheckpointManager:
 
         manager = self.managers[idx]
         if manager is None:
-            return False
+            raise RuntimeError("A requested adapter restore has no checkpoint manager")
 
         step = self.multi_run_manager.config[idx].ckpt.resume_step
-        if step == -1:
-            stable_steps = get_stable_ckpt_steps(manager.ckpt_dir)
-            if not stable_steps:
-                return False
-            step = max(stable_steps)
-
+        failure = None
         try:
             model_state_dict = dict(self.multi_run_manager.get_named_parameters_for_run(idx))
             run_state = RunState(
@@ -211,23 +349,32 @@ class MultiCheckpointManager:
             if not ckpt_path.exists():
                 raise FileNotFoundError(f"Checkpoint not found at {ckpt_path}")
             self.logger.info(f"Loading checkpoint from {ckpt_path}")
-            state_dict = torch.load(ckpt_path / f"rank_{self.world.rank}.pt", weights_only=False)
+            rank_path = ckpt_path / f"rank_{self.world.rank}.pt"
+            state_dict = torch.load(rank_path, weights_only=False)
+            if self.gradient_clipping is not None:
+                backend, max_norm = self.gradient_clipping
+                check_gradient_clipping_record(
+                    state_dict.get("gradient_clipping", UNRECORDED_CLIPPING), backend, max_norm, rank_path
+                )
             run_state.load_state_dict(state_dict)
 
-            self.logger.info(f"Resumed run {self.multi_run_manager.idx_2_id[idx]} from step {step}")
-            return True
         except Exception as e:
-            self.logger.error(f"Error loading checkpoint for run {idx}: {e}")
-            return False
+            failure = f"rank {self.world.rank}: {type(e).__name__}: {e}"
+        failures = [failure]
+        if self.world.world_size > 1:
+            failures = [None] * self.world.world_size
+            dist.all_gather_object(failures, failure)
+        if any(failures):
+            # This synchronized hook runs after the packer has emitted the first
+            # mixed batch. It cannot safely substitute a fresh or partial adapter.
+            raise RuntimeError(
+                f"Failed to restore run {self.multi_run_manager.idx_2_id[idx]} at step {step}: {next(message for message in failures if message)}"
+            )
+        self.logger.info(f"Resumed run {self.multi_run_manager.idx_2_id[idx]} from step {step}")
+        return True
 
-    def maybe_clean(self) -> None:
-        if not self.world.is_master:
-            return
-        for idx in self.multi_run_manager.used_idxs:
-            if self.managers[idx] is None:
-                continue
-            self.managers[idx].maybe_clean()
 
-
-def setup_multi_checkpoint_manager(output_dir: Path) -> tuple[MultiCheckpointManager, None]:
-    return MultiCheckpointManager(output_dir), None
+def setup_multi_checkpoint_manager(
+    output_dir: Path, *, gradient_clipping: tuple[str, float | None] | None = None
+) -> tuple[MultiCheckpointManager, None]:
+    return MultiCheckpointManager(output_dir, gradient_clipping=gradient_clipping), None

@@ -1,8 +1,11 @@
+import socket
+
 import pytest
 
 import prime_rl.value.service as service_module
 from prime_rl.configs.value import ValueEvaluatorConfig
 from prime_rl.value.service import (
+    ValueHTTPServer,
     ValueRequestService,
     ValueRequestTimeout,
     ValueRequestTooLarge,
@@ -14,6 +17,7 @@ from prime_rl.value.types import ValueEvaluationRequest
 def _service(
     *,
     max_batch_tokens: int = 10,
+    max_concurrency: int = 64,
     max_pending_requests: int = 8,
     max_pending_tokens: int = 100,
     request_timeout: float = 1.0,
@@ -22,6 +26,7 @@ def _service(
     config = ValueEvaluatorConfig(
         max_batch_tokens=max_batch_tokens,
         batch_wait_ms=batch_wait_ms,
+        max_concurrency=max_concurrency,
         max_pending_requests=max_pending_requests,
         max_pending_tokens=max_pending_tokens,
         request_timeout=request_timeout,
@@ -226,3 +231,29 @@ def test_request_arriving_after_collection_deadline_stays_at_fifo_head(monkeypat
     assert second is not None and second.token_ids == [[2, 2]]
     _complete(service, first)
     _complete(service, second)
+
+
+@pytest.mark.parametrize(
+    ("max_concurrency", "max_pending_requests", "expected_backlog"),
+    [
+        (100_000, 64, 100_000),
+        (64, 200_000, 200_000),
+        (2**40, 64, 2_147_483_647),
+    ],
+)
+def test_http_server_listens_with_a_backlog_covering_the_configured_burst(
+    monkeypatch, max_concurrency, max_pending_requests, expected_backlog
+):
+    backlogs: list[int] = []
+    listen = socket.socket.listen
+
+    def recording_listen(sock: socket.socket, backlog: int) -> None:
+        backlogs.append(backlog)
+        listen(sock, backlog)
+
+    monkeypatch.setattr(socket.socket, "listen", recording_listen)
+    service = _service(max_concurrency=max_concurrency, max_pending_requests=max_pending_requests)
+
+    ValueHTTPServer(("127.0.0.1", 0), service).server_close()
+
+    assert backlogs == [expected_backlog]

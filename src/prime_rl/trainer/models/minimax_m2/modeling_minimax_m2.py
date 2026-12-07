@@ -22,7 +22,12 @@ from prime_rl.trainer.models.minimax_m2.converting_minimax_m2 import (
     convert_tt_layer_to_hf,
     convert_tt_to_hf_moe,
 )
-from prime_rl.utils.sequence import get_cu_seqlens_from_position_ids
+from prime_rl.utils.sequence import (
+    PackedSequenceMetadata,
+    get_cu_seqlens_from_position_ids,
+    prepare_decoder_varlen_offsets,
+    validate_batched_varlen_mask,
+)
 
 logger = logging.get_logger(__name__)
 
@@ -166,6 +171,7 @@ class MiniMaxM2Model(MiniMaxM2PreTrainedModel):
         position_ids: Optional[torch.LongTensor] = None,
         inputs_embeds: Optional[torch.FloatTensor] = None,
         routed_experts: Optional[torch.LongTensor] = None,
+        packing_metadata: PackedSequenceMetadata | None = None,
     ) -> BaseModelOutputWithPast:
         """
         routed_experts (`torch.LongTensor` of shape `(batch_size, sequence_length, num_hidden_layers, num_experts_per_tok)`, *optional*):
@@ -177,9 +183,15 @@ class MiniMaxM2Model(MiniMaxM2PreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        if packing_metadata is not None:
+            packing_metadata.validate_shape(inputs_embeds.shape[0], inputs_embeds.shape[1], inputs_embeds.device)
+
         if self.config._attn_implementation in ("flash_attention_2", "flash_attention_3", "fa4"):
-            cu_seqlens, max_seqlen = get_cu_seqlens_from_position_ids(position_ids)
-            torch._dynamo.mark_dynamic(cu_seqlens, 0)
+            if packing_metadata is None:
+                cu_seqlens, max_seqlen = get_cu_seqlens_from_position_ids(position_ids, inputs_embeds.shape[:2])
+            else:
+                cu_seqlens, max_seqlen = packing_metadata.cu_seqlens, packing_metadata.max_seqlen
+            cu_seqlens = prepare_decoder_varlen_offsets(cu_seqlens, inputs_embeds.shape[0])
         else:
             max_seqlen = None
             cu_seqlens = None
@@ -203,6 +215,8 @@ class MiniMaxM2Model(MiniMaxM2PreTrainedModel):
 
 @auto_docstring
 class MiniMaxM2ForCausalLM(MiniMaxM2PreTrainedModel, GenerationMixin):
+    supports_packed_sequence_metadata = True
+
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_rep"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
@@ -230,6 +244,7 @@ class MiniMaxM2ForCausalLM(MiniMaxM2PreTrainedModel, GenerationMixin):
         logits_to_keep: Union[int, torch.Tensor] = 0,
         temperature: Union[torch.Tensor, None] = None,
         routed_experts: Optional[torch.LongTensor] = None,
+        packing_metadata: PackedSequenceMetadata | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> PrimeLmOutput:
         r"""
@@ -244,6 +259,9 @@ class MiniMaxM2ForCausalLM(MiniMaxM2PreTrainedModel, GenerationMixin):
         routed_experts (`torch.LongTensor` of shape `(batch_size, sequence_length, num_hidden_layers, num_experts_per_tok)`, *optional*):
             Routed experts for each token in the sequence. Only used for router replay.
         """
+        validate_batched_varlen_mask(
+            attention_mask, input_ids if input_ids is not None else inputs_embeds, self.config._attn_implementation
+        )
         assert use_cache is None, "use_cache is not supported for custom minimax_m2 for now"
         assert past_key_values is None, "past_key_values is not supported for custom minimax_m2 for now"
 
@@ -255,6 +273,7 @@ class MiniMaxM2ForCausalLM(MiniMaxM2PreTrainedModel, GenerationMixin):
 
         outputs: BaseModelOutputWithPast = self.model(
             input_ids=input_ids,
+            packing_metadata=packing_metadata,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
             routed_experts=routed_experts,

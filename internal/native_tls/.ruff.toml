@@ -1,0 +1,35 @@
+# Keep hash-bound upstream Python bytes unchanged. Only exact original paths
+# are excluded; maintained backends, validators and portable tests stay checked.
+extend = "../../pyproject.toml"
+force-exclude = true
+extend-exclude = [
+    "openai-harmony/python/openai_harmony/__init__.py",
+    "openai-harmony/tests/test_harmony.py",
+    "outlines-core/.github/actions/bump_version/bump_version.py",
+    "outlines-core/benchmarks/__init__.py",
+    "outlines-core/benchmarks/bench_json_schema.py",
+    "outlines-core/benchmarks/bench_kernels.py",
+    "outlines-core/benchmarks/bench_regex_guide.py",
+    "outlines-core/benchmarks/bench_torch_e2e.py",
+    "outlines-core/outlines_core/__init__.py",
+    "outlines-core/outlines_core/_json_schema.py",
+    "outlines-core/outlines_core/kernels/__init__.py",
+    "outlines-core/outlines_core/kernels/mlx.py",
+    "outlines-core/outlines_core/kernels/numpy.py",
+    "outlines-core/outlines_core/kernels/torch.py",
+    "outlines-core/tests/__init__.py",
+    "outlines-core/tests/test_guide.py",
+    "outlines-core/tests/test_imports.py",
+    "outlines-core/tests/test_index.py",
+    "outlines-core/tests/test_json_schema.py",
+    "outlines-core/tests/test_kernels.py",
+    "outlines-core/tests/test_statistical.py",
+    "outlines-core/tests/test_vocabulary.py",
+    "tensorboard-data-server/pip_package/build.py",
+    "tensorboard-data-server/pip_package/build_test.py",
+    "tensorboard-data-server/pip_package/install.py",
+    "tensorboard-data-server/pip_package/setup.py",
+    "tensorboard-data-server/pip_package/tensorboard_data_server/__init__.py",
+    "tensorboard-data-server/rustboard_core_doc_server.py",
+    "tensorboard-data-server/update_protos.py",
+]

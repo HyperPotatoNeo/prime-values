@@ -1,10 +1,12 @@
 import math
 import uuid
+from dataclasses import dataclass
 
 import verifiers.v1 as vf
 
-from prime_rl.configs.orchestrator import GibberishFilterConfig, RepetitionFilterConfig
+from prime_rl.configs.orchestrator import GibberishFilterConfig, RepetitionFilterConfig, ZeroAdvantageFilterConfig
 from prime_rl.orchestrator.filters import (
+    FilterResult,
     GibberishFilter,
     RepetitionFilter,
     apply_filters,
@@ -57,7 +59,13 @@ def _make_rollout(
         ]
     else:
         nodes = [_assistant_node(completion_ids, completion_logprobs)]
-    rollout = Rollout[vf.Task](task=vf.Task(idx=0, prompt=""), nodes=nodes, rewards={"reward": reward})
+    rollout = Rollout[vf.TaskData](
+        agent=vf.AgentInfo(config=vf.AgentConfig(), trainable=True),
+        ok=True,
+        task=vf.TraceTask(type="fixture", data=vf.TaskData(idx=0, prompt="")),
+        nodes=nodes,
+        rewards={"reward": vf.Reward(score=reward)},
+    )
     rollout.env_name = "test"
     rollout.group_id = uuid.uuid4()
     return rollout
@@ -135,10 +143,12 @@ def test_gibberish_aligns_logprobs_under_generation_prompt_scaffold():
     it; reading the aligned branch streams detects it."""
     gibberish_filter = _make_gibberish_filter()
 
-    rollout = Rollout[vf.Task](
-        task=vf.Task(idx=0, prompt=""),
+    rollout = Rollout[vf.TaskData](
+        agent=vf.AgentInfo(config=vf.AgentConfig(), trainable=True),
+        ok=True,
+        task=vf.TraceTask(type="fixture", data=vf.TaskData(idx=0, prompt="")),
         nodes=[_scaffold_assistant_node([50, 80, 120_000], [-1.0, -0.5, gibberish_filter.logprob_threshold - 1.0])],
-        rewards={"reward": 1.0},
+        rewards={"reward": vf.Reward(score=1.0)},
     )
 
     result = gibberish_filter.check(rollout)
@@ -400,3 +410,66 @@ def test_apply_filters_monitor_only_mixed_batch():
     assert dirty.reward == 1.0
     assert clean.is_filtered is False
     assert dirty.is_filtered is False
+
+
+# --- apply_filters tests (mixed monitor/enforce) ---
+
+
+def test_apply_filters_monitor_match_does_not_mask_later_enforcer():
+    """Regression: with the default post-batch order, a monitoring repetition match used to
+    ``break`` before the enforcing zero-advantage filter ran, so a zero-advantage rollout shipped."""
+    configs = [
+        GibberishFilterConfig(enforce=False),
+        RepetitionFilterConfig(enforce=False),
+        ZeroAdvantageFilterConfig(enforce=True),
+    ]
+    filters = setup_filters(configs, vocab_size=128_000, kind="post-batch")
+    baseline_zero = _make_rollout(completion_ids=[7], completion_logprobs=[-1.0])
+    repeat_zero, repeat_nonzero, repeat_none = (_make_rollout([7] * 3_000, [-0.001] * 3_000) for _ in range(3))
+    baseline_zero.advantages = [0.0]
+    repeat_zero.advantages = [0.0] * 3_000
+    repeat_nonzero.advantages = [1.0] * 3_000
+
+    apply_filters(filters, [baseline_zero, repeat_zero, repeat_nonzero, repeat_none])
+
+    assert baseline_zero.filter_results == {"gibberish": False, "repetition": False, "zero_advantage": True}
+    assert baseline_zero.is_filtered is True
+    repetition_only = {"gibberish": False, "repetition": True, "zero_advantage": False}
+    assert repeat_zero.filter_results == repetition_only
+    assert repeat_zero.is_filtered is True
+    assert repeat_nonzero.filter_results == repetition_only
+    assert repeat_nonzero.is_filtered is False
+    assert repeat_none.advantages is None and repeat_none.filter_results == repetition_only
+    assert repeat_none.is_filtered is False
+
+
+@dataclass
+class _StubFilter:
+    name: str
+    enforce: bool
+    hit: bool
+    calls: list[str]
+
+    def check(self, rollout: Rollout) -> FilterResult:
+        self.calls.append(self.name)
+        return FilterResult(detected=self.hit)
+
+
+def test_apply_filters_short_circuits_after_first_detection():
+    calls: list[str] = []
+    spec = [
+        ("m0", False, False),
+        ("m1", False, True),
+        ("m2", False, True),
+        ("e1", True, False),
+        ("e2", True, True),
+        ("m3", False, True),
+        ("e3", True, True),
+    ]
+    rollout = _make_rollout(completion_ids=[1], completion_logprobs=[-1.0])
+
+    apply_filters([_StubFilter(name, enforce, hit, calls) for name, enforce, hit in spec], [rollout])
+
+    assert calls == ["m0", "m1", "e1", "e2"]
+    assert rollout.filter_results == {name: name == "m1" for name, _, _ in spec}
+    assert rollout.is_filtered is True

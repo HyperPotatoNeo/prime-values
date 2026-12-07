@@ -25,7 +25,10 @@ import asyncio
 import inspect
 import math
 import os
+import sys
 import time
+from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import tomli_w
@@ -34,6 +37,7 @@ if TYPE_CHECKING:
     from renderers.base import Renderer
     from transformers.tokenization_utils import PreTrainedTokenizer
 
+    from prime_rl.duel.credit_audit import DuelCreditAudit
     from prime_rl.orchestrator.ckpt import CheckpointManager
     from prime_rl.transport.base import TrainingBatchSender
     from prime_rl.utils.client import InferencePool
@@ -47,13 +51,14 @@ from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.filters import setup_filters
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
+from prime_rl.orchestrator.observations import ObservationWindow
 from prime_rl.orchestrator.patches import (
     monkey_patch_chat_completion_logprobs,
     monkey_patch_oai_iterable_types,
 )
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
 from prime_rl.orchestrator.records import public_rollout_record
-from prime_rl.orchestrator.train_sink import TrainSink
+from prime_rl.orchestrator.train_sink import PendingReplay, TrainSink, replay_keys
 from prime_rl.orchestrator.train_source import TrainSource
 from prime_rl.orchestrator.types import (
     EvalBatch,
@@ -78,12 +83,14 @@ from prime_rl.utils.client import init_nccl_broadcast
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.logger import format_time, get_logger, setup_logger
 from prime_rl.utils.monitor import setup_monitor
-from prime_rl.utils.pathing import get_log_dir, get_rollout_dir, get_step_path
-from prime_rl.utils.usage_reporter import UsageReporter
-from prime_rl.utils.utils import (
-    clean_exit,
-    resolve_latest_ckpt_step,
+from prime_rl.utils.pathing import (
+    get_log_dir,
+    get_rollout_dir,
+    get_step_path,
+    resolve_orchestrator_latest,
 )
+from prime_rl.utils.process import prepare_rollout_file_limit
+from prime_rl.utils.utils import clean_exit
 from prime_rl.value.client import ValueEvaluatorClient
 from prime_rl.value.transport import ValueRolloutPublisher
 
@@ -120,6 +127,10 @@ def _scalar_summary(prefix: str, values: list[float]) -> dict[str, float]:
 
 
 class Orchestrator:
+    replay: PendingReplay | None = None
+    execution_context: dict | None = None
+    execution_next_control_poll: float = 0.0
+
     # Set in ``__init__``
     config: OrchestratorConfig
     progress: Progress
@@ -129,7 +140,7 @@ class Orchestrator:
     last_batch_at: float | None
     consecutive_empty_batches: int
     eval_triggered_at: dict[tuple[str, int], float]
-    ckpt_manager: CheckpointManager | None
+    ckpt_manager: CheckpointManager | None = None
     component_tasks: list[asyncio.Task]
 
     # Always set by ``setup()``
@@ -137,20 +148,20 @@ class Orchestrator:
     policy_inference: InferencePool
     monitor: Monitor
     sender: TrainingBatchSender
+    credit_audit: DuelCreditAudit | None = None
     train_envs: TrainEnvs
     train_source: TrainSource
     train_sink: TrainSink
     dispatcher: RolloutDispatcher
     watcher: WeightWatcher
     lag_monitor: EventLoopLagMonitor
-    periodic_logger: PeriodicLogger
+    periodic_logger: PeriodicLogger | None = None
 
     # Set by ``setup()`` only when relevant config is present
     renderer: Renderer | None
     mm_token_type_ids_mapping: dict[int, int] | None
     heart: Heartbeat | None
-    usage_reporter: UsageReporter | None
-    inference_metrics: InferenceMetricsCollector | None
+    inference_metrics: InferenceMetricsCollector | None = None
     eval_envs: EvalEnvs | None
     eval_sink: EvalSink | None
     eval_source: EvalSource | None
@@ -162,11 +173,25 @@ class Orchestrator:
 
     def __init__(self, config: OrchestratorConfig) -> None:
         self.config = config
+        self.execution_context = None
+        if "PRIME_ELASTIC_CONTEXT" in os.environ:
+            from prime_rl.utils.elastic_execution.context import load_context
+
+            self.execution_context = load_context(expected_role="orchestrator")
+        self.execution_last_ack = None
+        self.execution_last_ack_at = 0.0
+        self.execution_last_command = None
+        self.execution_last_action = None
+        self.execution_last_cut = None
+        self.execution_finalize_requested = False
+        self.execution_stop_requested = False
+        self.execution_shipped_step = self.execution_context["restored_step"] if self.execution_context else 0
         setup_logger(config.log.level, json_logging=config.log.json_logging)
         # Route the in-process v1 library logging through our handler. The
         # env server runs in a child process, so its logging is separate.
         intercept_vf_logging(logger="verifiers.v1", level="WARN")
         algorithms = sorted({env.algo.type for env in config.train.env if env.algo is not None})
+        get_logger().info(f"Rollout process open-file soft limit is {prepare_rollout_file_limit()}")
         get_logger().info(f"Starting orchestrator (algorithm: {', '.join(algorithms)})")
 
         if config.bench:
@@ -182,6 +207,7 @@ class Orchestrator:
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
         # ``step_time`` in the success log is real sink-to-sink cycle time
         self.last_batch_at = None
+        self.observation_window = ObservationWindow()
         # Trigger timestamps so eval success logs can report epoch duration
         self.eval_triggered_at = {}
         self.consecutive_empty_batches = 0
@@ -204,7 +230,6 @@ class Orchestrator:
         self.renderer = None
         self.mm_token_type_ids_mapping = None
         self.heart = None
-        self.usage_reporter = None
         self.inference_metrics = None
         self.eval_envs = None
         self.eval_sink = None
@@ -218,17 +243,66 @@ class Orchestrator:
 
     # ── lifecycle ──────────────────────────────────────────────────────────
 
+    def publish_discovery(self) -> None:
+        config = self.config
+        # Publish the complete discovery handoff in one rename. A shared trainer
+        # must bind the same checkpoint attempt as the orchestrator whose batches it consumes.
+        config_dir = config.output_dir / "control"
+        from prime_rl.utils.pathing import (
+            get_ckpt_dir,
+            has_adapter_checkpoint_layout,
+            write_shared_checkpoint_file,
+        )
+
+        shared_history = self.execution_context is None and has_adapter_checkpoint_layout(
+            get_ckpt_dir(config.output_dir)
+        )
+        shared = config.ckpt is not None and (
+            config.ckpt.shared_adapter if config.ckpt.shared_adapter is not None else shared_history
+        )
+
+        def discovery(step):
+            from prime_rl.orchestrator.grading import bind_fixed_grading
+
+            bind_fixed_grading(config, step)
+            record = config.model_dump(exclude_none=True, mode="json")
+            if record.get("ckpt") is not None:
+                record["ckpt"].pop("shared_adapter", None)
+                if shared and self.ckpt_manager is not None and self.execution_context is None:
+                    record["ckpt"]["attempt_id"] = self.ckpt_manager.attempt_id
+            return tomli_w.dumps(record).encode()
+
+        if shared_history and not shared:
+            raise ValueError(
+                "This directory belongs to a shared adapter. Use its checkpoint protocol or a fresh run directory."
+            )
+        if self.ckpt_manager is not None and self.execution_context is None and shared:
+            self.resume_step = self.ckpt_manager.register_attempt(discovery, max_steps=config.max_steps)
+        else:
+            if self.execution_context is None and self.ckpt_manager is not None:
+                from prime_rl.trainer.rl.fixed_checkpoint import validate_standalone_resume_target
+
+                selector = config.ckpt.resume_step
+                self.resume_step = (
+                    resolve_orchestrator_latest(self.ckpt_manager.ckpt_dir) if selector == -1 else selector
+                )
+                validate_standalone_resume_target(config, self.resume_step)
+            contents = discovery(self.resume_step if self.execution_context is None and self.ckpt_manager else None)
+            config_dir.mkdir(parents=True, exist_ok=True)
+            if self.execution_context is None:
+                (config_dir / "config_validation_error.txt").unlink(missing_ok=True)
+                if self.ckpt_manager is not None:
+                    # Scope validation errors to this producer even when its settings are unchanged.
+                    contents = f"# Orchestrator attempt {self.ckpt_manager.attempt_id}\n".encode() + contents
+            write_shared_checkpoint_file(config_dir / "orch.toml", contents)
+
     async def setup(self) -> None:
         """Install envs, load models/pools, resume from checkpoint, and
         construct the pipeline components."""
         config = self.config
         set_default_executor()
 
-        # Persist the resolved config alongside the run
-        config_dir = config.output_dir / "control"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        with open(config_dir / "orch.toml", "wb") as f:
-            tomli_w.dump(config.model_dump(exclude_none=True, mode="json"), f)
+        self.publish_discovery()
 
         get_logger().info(f"Initializing tokenizer ({config.tokenizer})")
         self.tokenizer = setup_tokenizer(config.tokenizer)
@@ -263,11 +337,6 @@ class Orchestrator:
 
         if config.heartbeat is not None:
             self.heart = Heartbeat(config.heartbeat.url)
-
-        usage_base_url = os.environ.get("PI_USAGE_BASE_URL")
-        usage_api_key = os.environ.get("PI_USAGE_API_KEY")
-        if usage_base_url and usage_api_key:
-            self.usage_reporter = UsageReporter()
 
         # Filters apply to train rollouts only
         pre_filters = setup_filters(config.pre_batch_filters, vocab_size=self.tokenizer.vocab_size, kind="pre-batch")
@@ -314,9 +383,15 @@ class Orchestrator:
             )
             get_logger().success("Eval environment(s) ready")
 
-        if config.ckpt is not None and config.ckpt.resume_step is not None and self.ckpt_manager is not None:
+        execution_resume = (
+            self.execution_context is not None
+            and self.execution_context.get("resume_orchestrator_checkpoint") is not None
+        )
+        if execution_resume:
+            self.resume_step = self.execution_context["restored_step"]
+        elif self.execution_context is not None and config.ckpt is not None and self.ckpt_manager is not None:
             if config.ckpt.resume_step == -1:
-                self.resume_step = resolve_latest_ckpt_step(self.ckpt_manager.ckpt_dir)
+                self.resume_step = resolve_orchestrator_latest(self.ckpt_manager.ckpt_dir)
             else:
                 self.resume_step = config.ckpt.resume_step
 
@@ -333,7 +408,16 @@ class Orchestrator:
             *(env.algorithm.setup() for env in self.train_envs),
         )
 
-        if config.wandb is not None and config.collect_inference_metrics:
+        if self.execution_context is not None and config.collect_inference_metrics:
+            # Allocation-owned execution: poll the committed serving membership at every sample and
+            # record through the monitor's canonical sink, with or without a W&B provider.
+            self.inference_metrics = InferenceMetricsCollector(
+                self.policy_inference.admin_clients,
+                membership=self.policy_inference,
+                sink=lambda metrics, observed_at: self.monitor.log_event(metrics, axis="wall_time", step=observed_at),
+            )
+            await self.inference_metrics.start()
+        elif config.wandb is not None and config.collect_inference_metrics:
             self.inference_metrics = InferenceMetricsCollector(
                 self.policy_inference.admin_clients,
                 roles=config.inference_metrics_roles,
@@ -349,27 +433,46 @@ class Orchestrator:
                 config.weight_broadcast.timeout,
                 inference_world_size=config.weight_broadcast.inference_world_size,
                 quantize_in_weight_transfer=config.weight_broadcast.quantize_in_weight_transfer,
+                endpoint_tp=config.weight_broadcast.endpoint_tp,
             )
 
         get_logger().info(f"Initializing training batch sender ({config.rollout_transport})")
         self.sender = setup_training_batch_sender(config.output_dir, config.rollout_transport)
 
         self.lora_name = config.model.lora.name if config.model.lora else None
+        if self.execution_context is not None:
+            self.policy_inference.lora_name = self.lora_name
 
-        if self.resume_step is not None and self.ckpt_manager is not None:
-            algorithm_states = self.ckpt_manager.load(self.progress, step=self.resume_step)
+        if self.resume_step is not None and (self.ckpt_manager is not None or execution_resume):
+            algorithm_states = (
+                self._load_execution_resume()
+                if execution_resume
+                else self.ckpt_manager.load(self.progress, step=self.resume_step)
+            )
             self._restore_algorithm_states(algorithm_states)
             # The checkpoint finished step ``resume_step``; resume at the next step. Derive the step
             # from ``resume_step`` (not the loaded progress.step) so it stays coordinated with the
             # trainer even when ``ckpt.skip_progress`` left the counter unrestored.
             self.progress.step = self.resume_step + 1
             get_logger().info(f"Resuming orchestrator from checkpoint step {self.resume_step}")
-            check_exists = config.weight_broadcast.type != "nccl"
-            wait_timeout = config.ckpt.wait_for_weights_timeout if config.ckpt else None
-            weights_path = get_weight_dir(
-                config.output_dir, self.resume_step, check_exists=check_exists, wait_timeout=wait_timeout
-            )
-            await self.policy_inference.update_weights(weights_path, lora_name=self.lora_name, step=self.resume_step)
+            if self.execution_context is not None:
+                if not self.policy_inference.adopted or any(
+                    artifact["step"] != self.resume_step for artifact in self.policy_inference.adopted.values()
+                ):
+                    raise ValueError("Elastic resume serving identity does not match the selected policy checkpoint")
+            elif config.weight_broadcast.type == "nccl":
+                # The restored trainer is the live sender; no filesystem weights
+                # or previous run's readiness markers identify this transfer.
+                weights_path = None
+            else:
+                wait_timeout = config.ckpt.wait_for_weights_timeout if config.ckpt else None
+                weights_path = get_weight_dir(
+                    config.output_dir, self.resume_step, wait_timeout=wait_timeout, adapter=self.lora_name is not None
+                )
+            if self.execution_context is None:
+                await self.policy_inference.update_weights(
+                    weights_path, lora_name=self.lora_name, step=self.resume_step
+                )
             if self.lora_name is not None:
                 self.policy_inference.update_model_name(self.lora_name)
                 self.policy.model_name = self.lora_name
@@ -377,6 +480,16 @@ class Orchestrator:
         else:
             get_logger().info("Training from scratch")
 
+        if config.rollout_credit_audit:
+            if any(env.algorithm.config.type != "duel_rl" for env in self.train_envs):
+                raise ValueError("rollout_credit_audit requires Duel RL training environments")
+            from prime_rl.duel.credit_audit import DuelCreditAudit
+
+            self.credit_audit = DuelCreditAudit(
+                config.output_dir / "rollout_credit_audit",
+                seq_len=config.rollout_credit_audit_seq_len or config.seq_len,
+                execution_context=self.execution_context,
+            )
         self.train_source = TrainSource(self.train_envs, seed=42)
         self.eval_source: EvalSource | None = (
             EvalSource(
@@ -391,17 +504,6 @@ class Orchestrator:
         assert config.max_inflight_rollouts is not None, "max_inflight_rollouts must be resolved before dispatcher init"
         log_interval = config.log.interval
         wandb_enabled = config.wandb is not None
-        self.dispatcher = RolloutDispatcher(
-            train_envs=self.train_envs,
-            eval_envs=self.eval_envs,
-            train_source=self.train_source,
-            eval_source=self.eval_source,
-            policy_pool=self.policy_inference,
-            policy=self.policy,
-            max_inflight_rollouts=config.max_inflight_rollouts,
-            tasks_per_minute=config.tasks_per_minute,
-            max_off_policy_steps=config.max_off_policy_steps,
-        )
         assert self.renderer is not None
         self.train_sink = TrainSink(
             config,
@@ -414,6 +516,21 @@ class Orchestrator:
             pre_filters=pre_filters,
             post_filters=post_filters,
             value_publisher=self.value_publisher,
+            credit_audit=self.credit_audit,
+        )
+        self.replay = self.train_sink.replay
+        self.dispatcher = RolloutDispatcher(
+            train_envs=self.train_envs,
+            eval_envs=self.eval_envs,
+            train_source=self.train_source,
+            eval_source=self.eval_source,
+            policy_pool=self.policy_inference,
+            policy=self.policy,
+            max_inflight_rollouts=config.max_inflight_rollouts,
+            tasks_per_minute=config.tasks_per_minute,
+            max_off_policy_steps=config.max_off_policy_steps,
+            credit_audit=self.credit_audit,
+            replay_groups=self.replay.groups if self.replay is not None else None,
         )
         self.eval_sink = EvalSink(eval_envs=self.eval_envs) if self.eval_envs is not None else None
         self.watcher = WeightWatcher(
@@ -427,29 +544,35 @@ class Orchestrator:
         # Single periodic logger for the whole pipeline. It's the only
         # consumer of ``dispatcher.metrics.drained()`` (which clears on read)
         self.lag_monitor = EventLoopLagMonitor()
+        pipeline_metric_keys = [
+            *list(self.dispatcher.gauges().keys()),
+            *DispatcherMetrics.drain_keys(
+                train_envs={e.name for e in self.train_envs},
+                eval_envs={e.name for e in self.eval_envs} if self.eval_envs is not None else set(),
+            ),
+            *list(self.watcher.gauges().keys()),
+            "event_loop_lag/min",
+            "event_loop_lag/mean",
+            "event_loop_lag/median",
+            "event_loop_lag/p90",
+            "event_loop_lag/p99",
+            "event_loop_lag/max",
+            "event_loop_lag/n",
+            *(self.value_publisher.metrics() if self.value_publisher is not None else []),
+            *(self.value_evaluator.metrics() if self.value_evaluator is not None else []),
+            *[f"algorithm/{env.name}/{key}" for env in self.train_envs for key in env.algorithm.metric_keys()],
+        ]
+        if self.execution_context is not None:
+            self.monitor.bind_metrics(pipeline_metric_keys, axis="wall_time")
         self.periodic_logger = PeriodicLogger(
             name="Pipeline",
             collect=self.collect_pipeline_view,
-            metric_keys=[
-                *list(self.dispatcher.gauges().keys()),
-                *DispatcherMetrics.drain_keys(
-                    train_envs={e.name for e in self.train_envs},
-                    eval_envs={e.name for e in self.eval_envs} if self.eval_envs is not None else set(),
-                ),
-                *list(self.watcher.gauges().keys()),
-                "event_loop_lag/min",
-                "event_loop_lag/mean",
-                "event_loop_lag/median",
-                "event_loop_lag/p90",
-                "event_loop_lag/p99",
-                "event_loop_lag/max",
-                "event_loop_lag/n",
-                *(self.value_publisher.metrics() if self.value_publisher is not None else []),
-                *(self.value_evaluator.metrics() if self.value_evaluator is not None else []),
-                *[f"algorithm/{env.name}/{key}" for env in self.train_envs for key in env.algorithm.metric_keys()],
-            ],
+            metric_keys=pipeline_metric_keys,
             interval=log_interval,
             wandb_enabled=wandb_enabled,
+            sink=(lambda payload, observed_at: self.monitor.log_event(payload, axis="wall_time", step=observed_at))
+            if self.execution_context is not None
+            else None,
         )
 
     async def start(self) -> None:
@@ -459,6 +582,15 @@ class Orchestrator:
         start_time = time.perf_counter()
         clean_exit = False
         loop_started = False
+        main_task = asyncio.current_task()
+        supervising = True
+
+        def on_component_done(task: asyncio.Task) -> None:
+            if not supervising or task.cancelled() or task.exception() is None or main_task.done():
+                return
+            get_logger().opt(exception=task.exception()).error(f"Orchestrator component {task.get_name()} failed")
+            main_task.cancel()
+
         try:
             await self.setup()
             get_logger().info(f"Starting orchestrator loop (max_steps={config.max_steps or 'infinite'})")
@@ -474,6 +606,9 @@ class Orchestrator:
                 asyncio.create_task(self.watcher.start(), name="watcher"),
             ]
 
+            for task in self.component_tasks:
+                task.add_done_callback(on_component_done)
+
             # Base-model eval (policy v0) — fires before any train rollouts, logged at the first
             # step, unless ``eval.skip_first_step=True`` (or this is a resume)
             self.maybe_trigger_eval(self.progress.step)
@@ -482,8 +617,15 @@ class Orchestrator:
             self.last_batch_at = time.perf_counter()
             loop_started = True
             await self.main_loop()
+            self._raise_if_component_failed()
             clean_exit = True
+        except asyncio.CancelledError:
+            self._raise_if_component_failed()
+            raise
         finally:
+            supervising = False
+            for task in self.component_tasks:
+                task.remove_done_callback(on_component_done)
             cleanup_errors: list[Exception] = []
             elapsed = format_time(time.perf_counter() - start_time)
             if clean_exit:
@@ -499,20 +641,36 @@ class Orchestrator:
             # ``progress.step - 1``. Checkpoint it as ``step_{progress.step - 1}`` (no-op before the
             # first ship).
             if loop_started and self.ckpt_manager is not None and self.progress.step > 1:
-                self.progress.step -= 1
+                checkpoint_progress = replace(self.progress, step=self.progress.step - 1)
                 get_logger().info("Writing final checkpoint")
                 try:
                     self.ckpt_manager.save(
-                        self.progress,
-                        step=self.progress.step,
+                        checkpoint_progress,
+                        step=checkpoint_progress.step,
                         algorithm_states=self._algorithm_states(),
                     )
                 except Exception as error:
                     cleanup_errors.append(error)
+            primary_error = sys.exception() if not clean_exit else None
+            stop_cancelled = None
             try:
-                await self.stop()
+                await self.stop(orderly=clean_exit and not cleanup_errors, primary_error=primary_error)
+            except asyncio.CancelledError as error:
+                clean_exit = False
+                stop_cancelled = error
             except Exception as error:
                 cleanup_errors.append(error)
+            if self.execution_context is not None:
+                try:
+                    self._write_execution_ack(
+                        "FAILED"
+                        if cleanup_errors or not clean_exit
+                        else "STOPPED"
+                        if self.execution_stop_requested
+                        else "FINALIZED"
+                    )
+                except Exception as error:
+                    cleanup_errors.append(error)
             if cleanup_errors:
                 if clean_exit:
                     raise ExceptionGroup("orchestrator finalization failed", cleanup_errors)
@@ -523,13 +681,36 @@ class Orchestrator:
             else:
                 get_logger().warning("Orchestrator cleanup complete (forced).")
             trim_process_memory()
+            if stop_cancelled is not None and primary_error is None:
+                raise stop_cancelled
+
+    def _raise_if_component_failed(self) -> None:
+        for task in self.component_tasks:
+            if task.done() and not task.cancelled() and task.exception() is not None:
+                raise task.exception()
 
     async def main_loop(self) -> None:
         """Consume ``Rollout``\\ s from the dispatcher and route them
         to the train / eval sink. Both sinks return a finalized batch (or
         ``None``) from ``add()``; we just dispatch on the result."""
         while not self.stopped.is_set():
-            if self.draining and self.dispatcher.is_idle:
+            if self.ckpt_manager is not None and self.execution_context is None:
+                self.ckpt_manager.check_admission()
+            if self.execution_context is not None:
+                if self.periodic_logger is not None:
+                    self.periodic_logger.raise_if_failed()
+                if self.inference_metrics is not None:
+                    self.inference_metrics.raise_if_failed()
+                await self._poll_execution_control()
+                if self.execution_stop_requested:
+                    break
+            if (
+                self.draining
+                and self.dispatcher.is_idle
+                and self._required_broadcasts_adopted()
+                and (self.ckpt_manager is None or self.ckpt_manager.trainer_admitted())
+                and (self.execution_context is None or self.execution_finalize_requested)
+            ):
                 get_logger().info("Pipeline drained, exiting main loop")
                 self.stopped.set()
                 break
@@ -556,9 +737,19 @@ class Orchestrator:
                     and self.config.value_function is not None
                     and not await self._passes_value_warmup(train_batch)
                 ):
+                    await self.discard_train_batch(train_batch, reason="value_warmup")
                     self.train_sink.reset_pre_filter_stats()
                     continue
                 await self.finalize_train_batch(train_batch)
+            elif train_batch is not None:
+                await self.discard_train_batch(train_batch, reason="drain")
+
+    async def discard_train_batch(self, batch: TrainBatch, *, reason: str) -> None:
+        if self.replay is not None:
+            await self.replay.retire(replay_keys(batch.samples))
+        if self.credit_audit is not None:
+            self.credit_audit.finish_unshipped(batch.credit_episodes or [], reason)
+        await self.record_observations(batch.rollouts, reason=reason, accumulate=False)
 
     async def _passes_value_warmup(self, batch: TrainBatch) -> bool:
         """Gate on the value version that scored this batch, with a live fallback."""
@@ -578,6 +769,31 @@ class Orchestrator:
         self.last_warmup_value_version = None
         return True
 
+    async def record_observations(self, rollouts, *, reason: str, accumulate: bool) -> None:
+        """Persist a disjoint returned window before releasing its large traces.
+
+        The unique window/part identity prevents collisions across restarts. An
+        unshipped window remains an explicit observation artifact, not a policy
+        update. Warmup/drain are separate from the policy-step denominator.
+        """
+        window = self.observation_window
+        step = self.progress.step
+        path = get_step_path(get_rollout_dir(self.config.output_dir), step)
+        await window.record_rollouts(
+            rollouts,
+            path,
+            step=step,
+            reason=reason,
+            keep_for_cohort=accumulate,
+            scoring_tasks=self.train_sink.scoring_tasks,
+        )
+        if accumulate:
+            window.add(rollouts)
+        else:
+            # Warmup and post-training observations are not policy updates.
+            await window.finish_async(disposition=reason)
+            self.observation_window = ObservationWindow()
+
     async def finalize_train_batch(self, batch: TrainBatch) -> None:
         """Ship one ``TrainBatch`` out to the trainer and handle the I/O
         side-effects (ckpt, save_rollouts, reference scoring, sender.send,
@@ -591,19 +807,16 @@ class Orchestrator:
         # dispatcher producing the next batch)
         now = time.perf_counter()
         step_time = (now - self.last_batch_at) if self.last_batch_at is not None else 0.0
-        self.last_batch_at = now
 
         if config.max_steps is not None and step > config.max_steps:
-            self.draining = True
-            self.dispatcher.disable_train_scheduling()
-            n_cancelled = await self.dispatcher.cancel_inflight_train_rollouts()
-            get_logger().info(
-                f"Draining pipeline (cancelled {n_cancelled} in-flight train rollout(s); "
-                f"any in-flight evals will complete)"
-            )
+            await self.discard_train_batch(batch, reason="drain")
+            await self._drain_training()
             return
 
         if not batch.samples:
+            if self.credit_audit is not None:
+                self.credit_audit.finish_unshipped(batch.credit_episodes or [], "empty_batch")
+            await self.record_observations(batch.rollouts, reason="discarded", accumulate=True)
             if batch.empty_batch_made_progress:
                 self.consecutive_empty_batches = 0
                 current, target, unit = self.train_sink.batch_progress()
@@ -611,7 +824,6 @@ class Orchestrator:
                     f"Step {step}: discarded {len(batch.rollouts)} untrainable rollout(s) while "
                     f"the train batch advanced to {current}/{target} {unit}"
                 )
-                self.train_sink.reset_pre_filter_stats()
                 return
             self.consecutive_empty_batches += 1
             get_logger().warning(
@@ -624,8 +836,8 @@ class Orchestrator:
                     f"{self.consecutive_empty_batches} consecutive empty train batches — "
                     "check filter config (pre_batch_filters / post_batch_filters) or task difficulty."
                 )
-            self.train_sink.reset_pre_filter_stats()
             return
+        self.last_batch_at = now
         self.consecutive_empty_batches = 0
         n_trainable = sum(1 for r in batch.rollouts if r.is_trainable)
         if n_trainable / len(batch.rollouts) <= 0.1:
@@ -637,35 +849,85 @@ class Orchestrator:
         # Serialize the typed Trace at the I/O boundary (disk + wandb sample tables); to_record
         # drops the per-node training tensors — they're for training, not the rollout record, and
         # can't round-trip json (raw numpy bytes).
-        rollout_dicts = [public_rollout_record(r) for r in batch.rollouts]
+        window = self.observation_window
+        all_rollouts = window.all(batch.rollouts)
         step_path = get_step_path(get_rollout_dir(config.output_dir), step)
-        await asyncio.to_thread(save_rollouts, rollout_dicts, step_path / "train_rollouts.jsonl")
+        await window.record_rollouts(
+            batch.rollouts,
+            step_path,
+            step=step,
+            reason="shipment",
+            keep_for_cohort=True,
+            scoring_tasks=self.train_sink.scoring_tasks,
+        )
 
-        await self.sender.send(TrainingBatch(examples=batch.samples, step=step))
+        num_tokens = sum(r.num_total_tokens for r in all_rollouts)
+        num_rollouts = len(all_rollouts)
+        num_unique_examples = len({r.group_id for r in all_rollouts})
+
+        payload = TrainingBatch(examples=batch.samples, step=step)
+        if self.credit_audit is not None:
+            if not batch.credit_episodes:
+                raise ValueError("audited shipment requires source expectations")
+            payload.audit_source = self.credit_audit.session
+            payload.audit_shipment = await self.credit_audit.shipment_async(step, batch.credit_episodes)
+        if self.replay is not None:
+            # A failed or cancelled send may already have published the batch.
+            self.replay.unshipped.difference_update(replay_keys(batch.samples))
+        await self.sender.send(payload)
+        window.shipment_accepted = True
+        # The sender accepted this shipment. Advance its cursor before the next await
+        # and give the shipped observation file a single owner, including on cancellation.
         self.progress.step += 1
+        self.progress.total_tokens += num_tokens
+        self.progress.total_samples += num_rollouts
+        self.progress.total_problems += num_unique_examples
+        if self.execution_context is not None:
+            self.execution_shipped_step = step
+        try:
+            await window.finish_async(disposition="shipped")
+        finally:
+            # A cancelled caller leaves its writer with the window for bounded shutdown.
+            # A completed or failed publication has already consumed this shipment.
+            if window.io_task is None:
+                self.observation_window = ObservationWindow()
+
         self.update_dispatch_gate()
+        if any(r["info"].get("sol_batch") for r in window.observer_rows):
+            from nemotron_rl.sol_batch import save_cohort
+
+            await asyncio.to_thread(
+                save_cohort,
+                window.observer_rows,
+                step,
+                window_id=window.id,
+                training_reward_sources=batch.training_reward_sources,
+            )
+        if self.execution_context is not None:
+            await self._save_execution_cut(step)
         # Checkpoint the step we just shipped (resume point: continue at step + 1).
         save_ckpt_time = await self.maybe_save_ckpt(step)
         trim_process_memory()
 
         # Rollout metrics over the {agg,<env>} × {all,effective} matrix. ``batch.rollouts`` is the
-        # full arrival window (errored + filtered included); ``.effective`` is the clean subset.
-        effective = batch.rollouts.effective
+        # remaining arrival window; all_rollouts also includes earlier diagnostic drains.
+        # "effective" retains its historical clean-arrival predicate; it is
+        # not the shipped cohort (which may include overflow from earlier arrivals).
+        effective = all_rollouts.effective
         metrics: dict[str, float] = {}
-        for subset, pool in (("all", batch.rollouts), ("effective", effective)):
+        for subset, pool in (("all", all_rollouts), ("effective", effective)):
             metrics |= pool.metrics.to_wandb(prefix="train/agg", subset=subset)
             for env_name, env_pool in pool.by_env().items():
                 metrics |= env_pool.metrics.to_wandb(prefix=f"train/{env_name}", subset=subset)
+        for source, counts in (batch.training_reward_sources or {}).items():
+            metrics.update({f"train/reward_sources/{source}/{name}": count for name, count in counts.items()})
 
         # Progress / timing / env-share / pre-filter accounting (assembled here, not in the metrics
         # objects). ``num_tokens`` is over the full arrival window; the input/output breakdown is over
-        # the effective (shipped) subset, summing the same ``vf.Trace`` token properties the metric
+        # the effective (clean-arrival) subset, summing the same ``vf.Trace`` token properties the metric
         # matrix reports.
-        num_tokens = sum(r.num_total_tokens for r in batch.rollouts)
         num_input = sum(r.num_input_tokens for r in effective)
         num_output = sum(r.num_output_tokens for r in effective)
-        num_rollouts = len(batch.rollouts)
-        num_unique_examples = len({r.group_id for r in batch.rollouts})
         metrics |= {
             "progress/tokens": num_tokens,
             "progress/input_tokens": num_input,
@@ -680,12 +942,13 @@ class Orchestrator:
             "time/wait_for_policy": self.wait_for_policy_time,
             "step": step,
         }
-        value_versions = [r.value_version for r in effective if r.value_version is not None]
+        current_effective = batch.rollouts.effective
+        value_versions = [r.value_version for r in current_effective if r.value_version is not None]
         if value_versions:
             metrics["value/evaluator_version"] = float(max(value_versions))
             metrics["value/evaluator_version_min"] = float(min(value_versions))
             metrics["value/evaluator_version_spread"] = float(max(value_versions) - min(value_versions))
-            value_rollouts = [rollout for rollout in effective if rollout.value_version is not None]
+            value_rollouts = [rollout for rollout in current_effective if rollout.value_version is not None]
             conditioned = [rollout for rollout in value_rollouts if rollout.value_prefix is not None]
             prefix_lengths = [
                 len(rollout.value_prefix.token_ids) for rollout in conditioned if rollout.value_prefix is not None
@@ -700,7 +963,12 @@ class Orchestrator:
                 "value/rollout_advantage": [],
                 "value/rollout_target": [],
             }
-            for rollout in effective:
+            for rollout in current_effective:
+                masks = (
+                    rollout.value_trajectory.credit_masks()
+                    if rollout.value_trajectory is not None
+                    else [sample.mask for sample in rollout.samples]
+                )
                 for prefix, branches in (
                     ("value/rollout_prediction", rollout.value_predictions),
                     ("value/rollout_advantage", rollout.value_advantages),
@@ -708,9 +976,9 @@ class Orchestrator:
                 ):
                     if branches is None:
                         continue
-                    for sample, values in zip(rollout.samples, branches, strict=True):
+                    for mask, values in zip(masks, branches, strict=True):
                         value_streams[prefix].extend(
-                            value for value, trainable in zip(values, sample.mask, strict=True) if trainable
+                            value for value, trainable in zip(values, mask, strict=True) if trainable
                         )
             for prefix, values in value_streams.items():
                 metrics |= _scalar_summary(prefix, values)
@@ -718,8 +986,8 @@ class Orchestrator:
             metrics |= self.value_evaluator.metrics()
         if self.value_publisher is not None:
             metrics |= self.value_publisher.metrics()
-        for env_name, env_pool in batch.rollouts.by_env().items():
-            metrics[f"batch/{env_name}"] = len(env_pool) / len(batch.rollouts)
+        for env_name, env_pool in all_rollouts.by_env().items():
+            metrics[f"batch/{env_name}"] = len(env_pool) / len(all_rollouts)
         if self.train_sink.pre_filter_seen > 0:
             metrics["pre_filters/all/dropped_rate"] = (
                 self.train_sink.pre_filter_dropped / self.train_sink.pre_filter_seen
@@ -728,35 +996,198 @@ class Orchestrator:
                 metrics[f"pre_filters/all/{name}/rate"] = count / self.train_sink.pre_filter_seen
         self.monitor.log(metrics, step=step)
         self.wait_for_policy_time = 0.0
-        self.monitor.log_samples(effective.rollouts, step=step)
+        self.monitor.log_samples(current_effective.rollouts, step=step)
         self.monitor.log_distributions(
             distributions={
-                "rewards": [r.reward for r in effective],
-                "advantages": [a for r in effective if (a := r.scalar_advantage()) is not None],
+                "rewards": [r.reward for r in current_effective],
+                "advantages": [a for r in current_effective if (a := r.scalar_advantage()) is not None],
             },
             step=step,
         )
 
-        if self.usage_reporter is not None:
-            run_id = os.getenv("RUN_ID", "")
-            if run_id:
-                self.usage_reporter.report_training_usage(
-                    run_id=run_id,
-                    step=step,
-                    tokens=num_input + num_output,
-                )
         if self.heart is not None:
             self.heart.beat()
 
-        self.progress.total_tokens += num_tokens
-        self.progress.total_samples += num_rollouts
-        self.progress.total_problems += num_unique_examples
-
-        self.log_train_batch(batch, step=step, step_time=step_time)
-
+        self.log_train_batch(batch, step=step, step_time=step_time, rollouts=all_rollouts)
         self.train_sink.reset_pre_filter_stats()
         self.maybe_trigger_eval(self.progress.step)
         trim_process_memory()
+        if config.max_steps is not None and step >= config.max_steps:
+            # The final shipment can close the policy-lag gate permanently;
+            # shutdown must not depend on collecting one more train batch.
+            await self._drain_training()
+
+    def _required_broadcasts_adopted(self) -> bool:
+        if self.execution_context is not None:
+            return self.config.max_steps is not None and self.policy.version >= self.config.max_steps
+        if self.config.weight_broadcast.type != "nccl" or self.config.max_steps is None:
+            return True
+        # The trainer omits NCCL broadcasts at steps >= max_steps - 1.
+        # Keep its receivers alive until every earlier broadcast has completed.
+        return self.policy.version >= max(0, self.config.max_steps - 2)
+
+    async def _drain_training(self) -> None:
+        self.draining = True
+        self.dispatcher.disable_train_scheduling()
+        n_cancelled = await self.dispatcher.cancel_inflight_train_rollouts()
+        get_logger().info(
+            f"Draining pipeline (cancelled {n_cancelled} in-flight train rollout(s); any in-flight evals will complete)"
+        )
+        if self.execution_context is not None:
+            self._write_execution_ack("ORCHESTRATOR_DRAINED")
+
+    def _execution_authority(self):
+        from prime_rl.utils.elastic_execution.storage import read_json
+
+        context = self.execution_context
+        authority = read_json(Path(context.get("authority_path", Path(context["control_dir"]) / "authority.json")))
+        if (
+            authority.get("schema_version") != 1
+            or any(authority.get(key) != context[key] for key in ("run_uid", "attempt_uid"))
+            or type(authority.get("term")) is not int
+            or authority["term"] < context["term"]
+        ):
+            raise ValueError("Invalid current orchestrator owner grant")
+        return authority
+
+    def _write_execution_ack(self, status):
+        from prime_rl.utils.elastic_execution.storage import atomic_json
+
+        context = self.execution_context
+        record = {
+            "schema_version": 1,
+            **{
+                key: context[key]
+                for key in ("run_uid", "attempt_uid", "generation", "slot_uid", "pod_uid", "incarnation")
+            },
+            "term": self._execution_authority()["term"],
+            "status": status,
+            "operation_id": self.execution_last_command,
+            "shipped_step": self.execution_shipped_step,
+            "adopted_step": self.policy.version,
+            "cut": self.execution_last_cut,
+        }
+        now = time.monotonic()
+        if record != self.execution_last_ack or now - self.execution_last_ack_at >= 5.0:
+            atomic_json(Path(context["control_dir"]) / "orchestrator-ack.json", {**record, "observed_at": time.time()})
+            self.execution_last_ack = record
+            self.execution_last_ack_at = now
+
+    async def _poll_execution_control(self):
+        from prime_rl.utils.elastic_execution.storage import read_json, validate_record
+
+        context = self.execution_context
+        if time.time() >= context["deadline"]:
+            raise TimeoutError("Elastic orchestrator reached its absolute attempt deadline")
+        now = time.monotonic()
+        if now < self.execution_next_control_poll:
+            return
+        self.execution_next_control_poll = now + 0.5
+        path = Path(context["control_dir"]) / "orchestrator-command.json"
+        if path.exists():
+            command = read_json(path)
+            validate_record(command, required=("run_uid", "attempt_uid", "term", "generation", "operation_id"))
+            if command.get("schema_version") != 1 or any(
+                command.get(key) != context[key] for key in ("run_uid", "attempt_uid", "generation")
+            ):
+                raise ValueError("Stale/incompatible orchestrator lifecycle command")
+            authority_term = self._execution_authority()["term"]
+            if command["term"] < authority_term:
+                return  # Old owner file remains until its successor republishes; no ACK.
+            if command["term"] > authority_term:
+                raise ValueError("Stale/incompatible orchestrator lifecycle command")
+            operation = command.get("operation_id")
+            if not isinstance(operation, str) or not operation:
+                raise ValueError("Orchestrator lifecycle command lacks an operation ID")
+            if operation == self.execution_last_command and command.get("action") != self.execution_last_action:
+                raise ValueError("Conflicting orchestrator lifecycle operation")
+            if command.get("action") == "finalize":
+                if not self.draining or self.execution_stop_requested:
+                    raise ValueError("Cannot finalize before the configured final shipment")
+                self.execution_finalize_requested = True
+            elif command.get("action") == "stop":
+                self.execution_stop_requested = True
+                self.dispatcher.disable_train_scheduling()
+            else:
+                raise ValueError("Unknown orchestrator lifecycle action")
+            self.execution_last_command = operation
+            self.execution_last_action = command["action"]
+        self._write_execution_ack(
+            "STOP_REQUESTED"
+            if self.execution_stop_requested
+            else "ORCHESTRATOR_DRAINED"
+            if self.draining
+            else "RUNNING"
+        )
+
+    def _load_execution_resume(self):
+        """Read the exact selected shipped cut through ordinary checkpoint encoding."""
+        from prime_rl.orchestrator.ckpt import load_progress
+        from prime_rl.utils.elastic_execution.storage import read_json, sha256_file, verify_artifact_manifest
+
+        context = self.execution_context
+        root = Path(context["resume_orchestrator_checkpoint"])
+        if not root.is_absolute() or root.is_symlink():
+            raise ValueError("Selected orchestrator cut must be an absolute regular owned directory")
+        manifest_path = root / "manifest.json"
+        if sha256_file(manifest_path) != context.get("resume_orchestrator_manifest_sha256"):
+            raise ValueError("Selected orchestrator cut manifest changed")
+        manifest = read_json(manifest_path)
+        source = manifest.get("identity", {})
+        step = context["restored_step"]
+        if (
+            source.get("run_uid") != context["run_uid"]
+            or source.get("step") != step
+            or source.get("shipped_step") != step
+            or source.get("next_step") != step + 1
+            or {entry["path"] for entry in manifest["files"]} != {"progress.pt"}
+        ):
+            raise ValueError("Selected orchestrator cut is not the matching shipped cursor")
+        verify_artifact_manifest(root, manifest)
+
+        skip_progress = self.config.ckpt is not None and self.config.ckpt.skip_progress
+        return load_progress(root, self.progress, skip_progress=skip_progress)
+
+    async def _save_execution_cut(self, step):
+        """Snapshot the same post-shipment progress used by the ordinary checkpoint."""
+        import copy
+
+        from prime_rl.orchestrator.ckpt import save_progress
+        from prime_rl.utils.elastic_execution.storage import artifact_manifest, atomic_json, sha256_file
+
+        context = self.execution_context
+        root = Path(context["canonical_dir"]) / "orchestrator-cuts" / f"step_{step}"
+        progress = copy.deepcopy(self.progress)
+        states = copy.deepcopy(self._algorithm_states())
+
+        def write_cut():
+            # Cut-local files only; the shared ack stays on the event loop, after this cut.
+            save_progress(root, progress, algorithm_states=states)
+            manifest = artifact_manifest(
+                root,
+                ["progress.pt"],
+                identity={
+                    **{
+                        key: context[key]
+                        for key in ("run_uid", "attempt_uid", "term", "generation", "pod_uid", "incarnation")
+                    },
+                    "step": step,
+                    "shipped_step": step,
+                    "next_step": progress.step,
+                },
+            )
+            manifest_path = root / "manifest.json"
+            atomic_json(manifest_path, manifest, immutable=True)
+            return manifest_path, sha256_file(manifest_path)
+
+        manifest_path, digest = await asyncio.to_thread(write_cut)
+        self.execution_last_cut = {
+            "step": step,
+            "path": str(root),
+            "manifest_path": str(manifest_path),
+            "sha256": digest,
+        }
+        self._write_execution_ack("RUNNING")
 
     def maybe_trigger_eval(self, step: int) -> None:
         """Fire eligible eval epochs and flip to ``PREFER_EVAL`` if anything
@@ -851,12 +1282,12 @@ class Orchestrator:
             payload["event_loop_lag/n"] = float(lag_stats.n)
         return body, payload
 
-    def log_train_batch(self, batch: TrainBatch, *, step: int, step_time: float) -> None:
+    def log_train_batch(self, batch: TrainBatch, *, step: int, step_time: float, rollouts=None) -> None:
         """Per-step ``Step …`` success line. Multi-env runs append an indented ``╰─`` line per env.
         ``Error`` is the sink-level rate (errored arrivals / total arrivals, over the full window);
-        the quality metrics are over the effective (clean, trained-on) subset; ``Trainable`` is
+        the quality metrics are over the effective (clean-arrival) subset; ``Trainable`` is
         relative to all generated rollouts."""
-        rollouts = batch.rollouts
+        rollouts = batch.rollouts if rollouts is None else rollouts
         effective = rollouts.effective
         eff = effective.metrics
         n_generated = len(rollouts)
@@ -891,11 +1322,48 @@ class Orchestrator:
             )
         get_logger().success("\n\t\t ".join(lines))
 
+    def evaluation_cohort(self, env_name: str, trigger_step: int, **observed) -> dict:
+        """Immutable identity of one evaluation cohort in allocation-owned metric records."""
+        context = self.execution_context
+        assert context is not None
+        return {
+            "cohort_id": f"{context['attempt_uid']}/{context['branch_id']}/{env_name}/{trigger_step}",
+            "attempt_uid": context["attempt_uid"],
+            "branch_id": context["branch_id"],
+            "env": env_name,
+            "trigger_step": trigger_step,
+            **observed,
+        }
+
+    def report_interrupted_evaluations(self) -> None:
+        """Record every evaluation cohort still pending at shutdown as discarded.
+
+        An ordinary restart keeps no journal of live cohorts and starts evaluation afresh, so
+        these are interrupted evidence: never zero, never complete."""
+        for env_name, trigger_step in sorted(self.eval_triggered_at):
+            cohort = self.evaluation_cohort(
+                env_name,
+                trigger_step,
+                reason="evaluation_interrupted",
+                state="discarded",
+                resume="ordinary restart keeps no evaluation journal",
+            )
+            self.monitor.log_event({}, axis="evaluation_cohort", step=trigger_step, kind="diagnostic", detail=cohort)
+
     async def finalize_eval_batch(self, batch: EvalBatch) -> None:
         """Persist + log one completed eval epoch (save_rollouts,
         monitor.log_eval_samples, monitor.log)."""
         if not batch.rollouts:
             get_logger().warning(f"Eval @ step={batch.step} env={batch.env_name}: no rollouts returned, skipping log")
+            self.eval_triggered_at.pop((batch.env_name, batch.step), None)
+            if self.execution_context is not None:
+                self.monitor.log_event(
+                    {},
+                    axis="evaluation_cohort",
+                    step=batch.step,
+                    kind="diagnostic",
+                    detail=self.evaluation_cohort(batch.env_name, batch.step, state="empty", returned_rollouts=0),
+                )
             return
 
         rollout_dicts = [public_rollout_record(r) for r in batch.rollouts]
@@ -921,7 +1389,31 @@ class Orchestrator:
             metrics |= pool.metrics.to_wandb(prefix=f"eval/{batch.env_name}", subset=subset)
         metrics[f"eval/{batch.env_name}/policy_version"] = float(policy_version)
         metrics["step"] = float(batch.step)
-        self.monitor.log(metrics, step=batch.step)
+        if self.execution_context is None:
+            self.monitor.log(metrics, step=batch.step)
+        else:
+            # An evaluation cohort has its own axis and identity; it is never a shipping-step row.
+            # Group-start versions bound the sampled weights from below only.
+            assert self.eval_envs is not None
+            env = self.eval_envs.get(batch.env_name)
+            expected = env.config.group_size * len(env.examples)
+            returned = sum(1 for _ in rollouts)
+            cohort = self.evaluation_cohort(
+                batch.env_name,
+                batch.step,
+                state="complete" if returned == expected else "partial",
+                expected_rollouts=expected,
+                returned_rollouts=returned,
+                effective_rollouts=sum(1 for _ in effective),
+                source_policy={
+                    "lower_bound": policy_version,
+                    "lower_bound_basis": "group_start_version",
+                    "group_start_version_max": max(policy_versions),
+                    "upper_bound": None,
+                    "provenance": "mixed" if len(policy_versions) > 1 else "unknown",
+                },
+            )
+            self.monitor.log_event(metrics, axis="evaluation_cohort", step=batch.step, detail=cohort)
 
         # Success line — reward / turns / truncation over the effective set, error rate + branches
         # over the full returned cohort. ``Stat.mean()`` is 0.0 for an empty set.
@@ -1005,7 +1497,7 @@ class Orchestrator:
         re-evaluate the dispatch gate (may resume if the trainer caught up)."""
         self.update_dispatch_gate()
 
-    async def stop(self) -> None:
+    async def stop(self, *, orderly: bool = False, primary_error: BaseException | None = None) -> None:
         """Bounded best-effort teardown of all components. Has a global
         timeout so a wedged peer can't keep the process alive forever —
         training artifacts are already persisted before this is reached."""
@@ -1019,27 +1511,72 @@ class Orchestrator:
                     if inspect.isawaitable(result):
                         await result
                 except Exception as error:
-                    errors.append(error)
-                    get_logger().warning(f"Failed to clean up {label}: {error!r}")
+                    if error is not primary_error and all(error is not prior for prior in errors):
+                        errors.append(error)
+                        get_logger().warning(f"Failed to clean up {label}: {error!r}")
+
+            async def join_component(task: asyncio.Task) -> None:
+                await safe_cancel(task)
+                # Component-local stop methods may already have joined this
+                # task and swallowed a failure that happened during shutdown.
+                error = None if task.cancelled() else task.exception()
+                if error is not None and error is not primary_error:
+                    raise error
 
             if self.sender is not None:
                 await attempt("training batch sender", self.sender.close)
             if self.dispatcher is not None:
                 await attempt("dispatcher", self.dispatcher.stop)
+            if self.watcher is not None:
+                await attempt("weight watcher", self.watcher.stop)
+            if self.dispatcher is not None and self.credit_audit is not None:
+                await attempt("interrupted rollout deliveries", self.dispatcher.finish_audit_deliveries)
             if self.train_sink is not None:
                 await attempt("train sink", self.train_sink.stop)
+
+                def audit_tail(queued):
+                    # The arrival window may include already settled rows.
+                    for group in self.train_sink.pending_groups.values():
+                        for rollout in group:
+                            self.credit_audit.drop(rollout, "tail_incomplete_group")
+                    for rollout in self.train_sink.pending_batch:
+                        self.credit_audit.drop(rollout, "tail_partial_batch")
+                    for rollout in queued:
+                        self.credit_audit.drop(rollout, "tail_unprocessed_arrival")
+
+                async def save_tail():
+                    # Preserve independent tail arrivals even if a settled writer reported an error.
+                    self.observation_window = ObservationWindow()
+                    tail = list(self.train_sink.pending_rollouts)
+                    queued_start = len(tail)
+                    if self.dispatcher is not None:
+                        while not self.dispatcher.out_q.empty():
+                            returned = self.dispatcher.out_q.get_nowait()
+                            if returned.kind == "train":
+                                tail.append(returned)
+                    if self.credit_audit is not None:
+                        await attempt("rollout credit dispositions", lambda: audit_tail(tail[queued_start:]))
+                    if tail:
+                        await self.record_observations(tail, reason="tail", accumulate=False)
+
+                window = self.observation_window
+                await attempt("observation writer", window.wait_for_io)
+                # A failed append can leave earlier parts intact. Only unaccepted work may be sealed as interrupted.
+                if not window.shipment_accepted and window.path is not None:
+                    await attempt(
+                        "interrupted observation window", lambda: window.finish_async(disposition="interrupted")
+                    )
+                await attempt("unshipped observations", save_tail)
             if self.value_publisher is not None:
                 await attempt("value rollout publisher", self.value_publisher.close)
                 self.value_publisher = None
-            if self.watcher is not None:
-                await attempt("weight watcher", self.watcher.stop)
             if self.periodic_logger is not None:
                 await attempt("periodic logger", self.periodic_logger.stop)
             if self.lag_task is not None:
                 await attempt("event-loop lag monitor", lambda: safe_cancel(self.lag_task))
                 self.lag_task = None
             for task in self.component_tasks:
-                await attempt(f"component task {task.get_name()!r}", lambda task=task: safe_cancel(task))
+                await attempt(f"component task {task.get_name()!r}", lambda task=task: join_component(task))
             self.component_tasks.clear()
             if self.inference_metrics is not None:
                 await attempt("inference metrics", self.inference_metrics.stop)
@@ -1055,22 +1592,48 @@ class Orchestrator:
                 await attempt("training environment servers", self.train_envs.shutdown)
             if self.eval_envs is not None:
                 await attempt("evaluation environment servers", self.eval_envs.shutdown)
-            if self.usage_reporter is not None:
-                await attempt("usage reporter", self.usage_reporter.close)
+            if self.monitor is not None and self.execution_context is not None:
+                await attempt("interrupted evaluation report", self.report_interrupted_evaluations)
             if self.monitor is not None:
                 await attempt("monitor", self.monitor.close)
+            if self.credit_audit is not None:
+                await attempt(
+                    "rollout credit audit", lambda: self.credit_audit.close_async(orderly=orderly and not errors)
+                )
             if errors:
                 raise ExceptionGroup("orchestrator cleanup failed", errors)
 
         task = asyncio.create_task(teardown())
-        _, pending = await asyncio.wait({task}, timeout=SHUTDOWN_TIMEOUT_S)
-        if pending:
-            get_logger().warning(
-                f"Orchestrator shutdown did not complete within {SHUTDOWN_TIMEOUT_S}s; "
-                "forcing process exit. Training artifacts are already persisted."
-            )
-            os._exit(1)
-        await task
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + SHUTDOWN_TIMEOUT_S
+        interrupted = None
+        while not task.done():
+            try:
+                _, pending = await asyncio.wait({task}, timeout=max(0, deadline - loop.time()))
+            except asyncio.CancelledError as error:
+                interrupted = error
+                # Skip the audit end if close has not started. If the end has
+                # already been written, finish its sync while retaining the
+                # cancelled terminal status for the orchestrator.
+                orderly = False
+                continue
+            if pending:
+                get_logger().warning(
+                    f"Orchestrator shutdown did not complete within {SHUTDOWN_TIMEOUT_S}s; "
+                    "forcing process exit. Training artifacts are already persisted."
+                )
+                os._exit(1)
+        try:
+            task.result()
+        except Exception as error:
+            if interrupted is not None:
+                raise interrupted from error
+            raise
+        finally:
+            if self.ckpt_manager is not None:
+                self.ckpt_manager.close()
+        if interrupted is not None:
+            raise interrupted
 
 
 @clean_exit

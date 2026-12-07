@@ -1,39 +1,36 @@
 import asyncio
+import os
+import time
 from argparse import Namespace
+from dataclasses import asdict
 from typing import Any
 
 import uvloop
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.datastructures import State
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.openai.api_server import init_app_state
-from vllm.entrypoints.openai.cli_args import make_arg_parser, validate_parsed_serve_args
-from vllm.entrypoints.openai.engine.protocol import ErrorResponse
+from vllm.entrypoints.launchers.api_server.app_state import init_app_state
+from vllm.entrypoints.launchers.cli_args import make_arg_parser, validate_parsed_serve_args
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.lora.protocol import LoadLoRAAdapterRequest
 from vllm.logger import init_logger
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.inference_backend import BACKEND_CAPABILITIES
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.weight_update import WeightUpdateConflict, WeightUpdateCoordinator
 
 logger = get_logger()
 from prime_rl.inference.patches import (
     monkey_patch_dp_coordinator_startup_timeout,
-    monkey_patch_harmony_stop_token_propagation,
     monkey_patch_nano_v3_reasoning_parser,
     monkey_patch_strip_routed_experts_from_chat,
-    monkey_patch_tokenize_params_validation,
     monkey_patch_vllm_padded_input_scrub,
 )
 
-# NOTE: Fix harmony stop token propagation for GPT-OSS models
-# Upstream issue still open: https://github.com/vllm-project/vllm/issues/22519
-monkey_patch_harmony_stop_token_propagation()
-# NOTE: Monkeypatch TokenizeParams to fix overly conservative validation
-# Still needed in vLLM 0.20 — upstream rejects prompt_len > max_model_len - max_tokens
-monkey_patch_tokenize_params_validation()
 # NOTE: Register Nano V3 reasoning parser so configs can use
 # `reasoning_parser = "nano_v3"` without a vLLM plugin file.
 monkey_patch_nano_v3_reasoning_parser()
@@ -51,7 +48,7 @@ monkey_patch_strip_routed_experts_from_chat()
 # weights concurrently (multi-node disaggregated deployments).
 monkey_patch_dp_coordinator_startup_timeout()
 
-logger = init_logger("vllm.entrypoints.openai.api_server")
+logger = init_logger("vllm.entrypoints.launchers.api_server.entry")
 
 # Create our own router for custom endpoints
 router = APIRouter()
@@ -68,11 +65,20 @@ def models(request: Request) -> OpenAIServingModels:
 WORKER_EXTENSION_CLS = {
     "nccl": "prime_rl.inference.vllm.worker.nccl.NCCLWeightUpdateWorker",
     "filesystem": "prime_rl.inference.vllm.worker.filesystem.FileSystemWeightUpdateWorker",
+    "elastic": "prime_rl.inference.vllm.worker.elastic.ElasticWeightUpdateWorker",
 }
+
+
+def _reject_unfenced_mutation(request: Request):
+    if getattr(request.app.state, "elastic_execution_gate", None) is not None or getattr(
+        request.app.state, "elastic_frozen_dependency", False
+    ):
+        raise HTTPException(status_code=409, detail="Allocation-owned policy mutations require /elastic_control")
 
 
 @router.post("/pause")
 async def pause(request: Request):
+    _reject_unfenced_mutation(request)
     logger.debug("Received /pause request (mode=keep, clear_cache=False)")
     await engine_client(request).pause_generation(mode="keep", clear_cache=False)
     return {"status": "paused"}
@@ -80,19 +86,151 @@ async def pause(request: Request):
 
 @router.post("/resume")
 async def resume(request: Request):
+    _reject_unfenced_mutation(request)
     await engine_client(request).resume_generation()
     return {"status": "resumed"}
 
 
+@router.get("/is_paused")
+async def is_paused(request: Request):
+    return {"is_paused": await engine_client(request).is_paused()}
+
+
+@router.get("/weight_info")
+async def weight_info(request: Request):
+    result = {"weight_version": await engine_client(request).get_weight_version(), "idempotent_weight_updates": True}
+    result.update(engine="vllm", capabilities=asdict(BACKEND_CAPABILITIES["vllm"]))
+    gate = getattr(request.app.state, "elastic_execution_gate", None)
+    if gate is not None:
+        result["elastic_execution"] = gate.attestation
+        if gate.transfer_protocol is not None:
+            result["transfer_protocol"] = gate.transfer_protocol
+    return result
+
+
+@router.post("/elastic_control")
+async def elastic_control(request: Request):
+    gate = getattr(request.app.state, "elastic_execution_gate", None)
+    if gate is None:
+        raise HTTPException(status_code=409, detail="This engine is not allocation-owned")
+    from prime_rl.utils.elastic_execution.serving import ServingMembershipPending, ServingOwnerSuperseded
+
+    command = await request.json()
+
+    async def operate(data):
+        client = engine_client(request)
+        if data["action"] == "pause":
+            await client.pause_generation(mode="keep", clear_cache=False)
+        elif data["action"] == "resume":
+            await client.resume_generation()
+        else:
+            if not await client.is_paused():
+                raise ValueError("Elastic adoption requires a settled pause")
+            if data["artifact"]["kind"] == "base":
+                # The gate verified the exact immutable startup model. Label it
+                # without redundantly loading its full parameters again.
+                pass
+            elif data["artifact"]["kind"] == "lora":
+                if not data.get("lora_name"):
+                    raise ValueError("LoRA adoption requires its configured adapter name")
+                response = await _load_lora_adapter(
+                    LoadLoRAAdapterRequest(lora_name=data["lora_name"], lora_path=data["load_path"]), request
+                )
+                if isinstance(response, JSONResponse):
+                    raise RuntimeError("LoRA adoption failed; this engine must be quarantined")
+            elif data["artifact"].get("transport") == "nccl":
+                outcomes = await client.collective_rpc(
+                    "update_weights_from_transfer", args=(data["transfer"]["namespace"], data["transfer"]["bound"])
+                )
+                if any(outcome.startswith("quarantined") for outcome in outcomes):
+                    raise RuntimeError(f"Live policy transfer left this engine unloadable: {outcomes}")
+                failed = [outcome for outcome in outcomes if outcome != "ok"]
+                if failed:
+                    return failed[0]  # clean: the gate leaves this engine paused and unattested
+            else:
+                await client.collective_rpc("update_weights_from_path", args=(data["load_path"],))
+            await client.update_weight_version(str(data["artifact"]["step"]))
+
+    async def join(descriptor, unit_uid):
+        client = engine_client(request)
+        member = next(m for m in descriptor["members"] if m["unit_uid"] == unit_uid)
+        expected = [1 + member["rank_offset"] + local for local in range(member["ranks"])]
+        workers = len(await client.collective_rpc("liveness_probe"))
+        if workers != member["ranks"]:
+            raise ValueError(f"Unit {unit_uid} has {workers} workers but declares {member['ranks']} transfer ranks")
+        ranks = sorted(await client.collective_rpc("transfer_join", args=(descriptor, unit_uid)))
+        if ranks != expected:
+            raise ValueError(f"Unit {unit_uid} workers took ranks {ranks}; its rank offset requires {expected}")
+        while True:
+            states = await client.collective_rpc("transfer_join_status", args=(descriptor["namespace"],))
+            if all(state == "JOINED" for state in states):
+                return
+            if (
+                any(state not in ("JOINED", "JOINING") for state in states)
+                or time.time() >= descriptor["deadline"] + 10.0
+            ):
+                raise ValueError(
+                    f"Policy-transfer epoch {descriptor['epoch']} did not form on unit {unit_uid}: {states}"
+                )
+            await asyncio.sleep(0.25)
+
+    try:
+        if isinstance(command, dict) and command.get("action") == "transfer_join":
+            result = await gate.join(command, join)
+        else:
+            result = await gate.run(command, operate)
+    except (ServingOwnerSuperseded, ServingMembershipPending) as error:
+        # Returned, not raised: vLLM's HTTPException handler accepts only a string detail, so the
+        # structured retry detail the pool classifies is kept out of it. Expected; logged at DEBUG.
+        logger.debug("elastic_control %s refused: %s", error.detail.get("operation_id"), error.detail.get("code"))
+        return JSONResponse({"detail": error.detail}, status_code=409)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"status": "ok", "elastic_execution": gate.attestation, **(result or {})}
+
+
 @router.post("/update_weights")
 async def update_weights(request: Request):
+    """Adopt weights and publish their label; the admin caller must pause first."""
+    _reject_unfenced_mutation(request)
     data = await request.json()
-    await engine_client(request).collective_rpc("update_weights_from_path", args=(data.get("weight_dir"),))
+    step = data.get("weight_version")
+    if getattr(request.app.state, "salt_cache_by_weight_version", False) and step is None:
+        raise HTTPException(status_code=400, detail="Versioned prefix caching requires an explicit weight_version")
+    if step is not None and (type(step) is not int or not 0 <= step <= 2**63 - 1):
+        raise HTTPException(status_code=400, detail="weight_version must be a nonnegative int64 policy step")
+    client = engine_client(request)
+
+    async def adopt():
+        if getattr(request.app.state, "salt_cache_by_weight_version", False):
+            previous = await client.get_weight_version()
+            if previous != "default" and step <= int(previous):
+                raise HTTPException(
+                    status_code=400, detail="Versioned prefix caching requires increasing weight_version"
+                )
+        await client.collective_rpc("update_weights_from_path", args=(data.get("weight_dir"),))
+        # Publish only after every worker has loaded the weights.
+        await client.update_weight_version("default" if step is None else str(step))
+
+    if step is None:
+        await adopt()
+    else:
+        if not hasattr(request.app.state, "weight_update_coordinator"):
+            request.app.state.weight_update_coordinator = WeightUpdateCoordinator()
+        try:
+            await request.app.state.weight_update_coordinator.run(data.get("weight_dir"), step, adopt)
+        except WeightUpdateConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
     return {"status": "ok"}
 
 
 @router.post("/load_lora_adapter")
 async def load_lora_adapter(lora_request: LoadLoRAAdapterRequest, raw_request: Request):
+    _reject_unfenced_mutation(raw_request)
+    return await _load_lora_adapter(lora_request, raw_request)
+
+
+async def _load_lora_adapter(lora_request: LoadLoRAAdapterRequest, raw_request: Request):
     """Wrapper around vLLM's /v1/load_lora_adapter.
 
     prime-rl reloads a fixed-name adapter with fresh weights every step (the path
@@ -136,6 +274,7 @@ async def liveness(raw_request: Request):
 
 @router.post("/init_broadcaster")
 async def init_broadcaster(request: Request):
+    _reject_unfenced_mutation(request)
     data = await request.json()
     host = data.get("host")
     port = data.get("port")
@@ -167,6 +306,30 @@ async def custom_init_app_state(
     await init_app_state(engine_client, state, args, supported_tasks)
 
     state.liveness_timeout_seconds = args.liveness_timeout_seconds
+    state.salt_cache_by_weight_version = getattr(args, "salt_cache_by_weight_version", False)
+    if "PRIME_ELASTIC_CONTEXT" in os.environ:
+        from prime_rl.utils.elastic_execution.context import load_context
+        from prime_rl.utils.elastic_execution.serving import validate_serving_config
+
+        context = load_context()
+        state.elastic_resolved_serving_identity = validate_serving_config(context, args, engine_client.model_config)
+        if context["role"] == "inference":
+            from prime_rl.utils.elastic_execution.serving import ServingOperationGate
+
+            state.elastic_execution_gate = ServingOperationGate(context, args.model)
+            from prime_rl.utils.elastic_execution.transfer import PROTOCOL
+
+            # Advertised only when the supervisor bound live transfer for this unit and the receiving
+            # worker was installed for it; file-only units never claim the protocol.
+            if (
+                getattr(args, "worker_extension_cls", None) == WORKER_EXTENSION_CLS["elastic"]
+                and context.get("transfer_protocol") == PROTOCOL
+            ):
+                state.elastic_execution_gate.transfer_protocol = PROTOCOL
+        elif context["role"] == "judge":
+            state.elastic_frozen_dependency = True
+        else:
+            raise ValueError("Unsupported allocation-owned vLLM role")
 
     # Swap in our ServingTokens subclass for /inference/v1/generate so the
     # X-data-parallel-rank header and routed_experts response field — both
@@ -177,12 +340,14 @@ async def custom_init_app_state(
         upstream = state.serving_tokens
         prime_serving = object.__new__(PrimeRlServingTokens)
         prime_serving.__dict__.update(upstream.__dict__)
+        prime_serving.salt_cache_by_weight_version = state.salt_cache_by_weight_version
+        prime_serving.allocation_owned = getattr(state, "elastic_execution_gate", None) is not None
         state.serving_tokens = prime_serving
 
 
-import vllm.entrypoints.openai.api_server
+import vllm.entrypoints.launchers.api_server.entry
 import vllm.v1.utils
-from vllm.entrypoints.openai.api_server import build_app as _original_build_app
+from vllm.entrypoints.launchers.app import build_app as _original_build_app
 from vllm.v1.utils import run_api_server_worker_proc as _original_run_api_server_worker_proc
 
 
@@ -190,6 +355,17 @@ def custom_build_app(args: Namespace, supported_tasks: tuple, model_config=None)
     """
     Wrap build_app to include our custom router.
     """
+    from vllm import envs
+
+    if envs.VLLM_SERVER_DEV_MODE:
+        raise ValueError("VLLM_SERVER_DEV_MODE conflicts with Proximax weight-update admin routes; leave it disabled")
+    if "PRIME_ELASTIC_CONTEXT" in os.environ:
+        from prime_rl.utils.elastic_execution.context import load_context
+        from prime_rl.utils.elastic_execution.serving import validate_serving_config
+
+        if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
+            raise ValueError("Allocation-owned serving requires stock dynamic LoRA routes and resolvers disabled")
+        validate_serving_config(load_context(), args, model_config)
     app = _original_build_app(args, supported_tasks, model_config)
     app.include_router(router)
     return app
@@ -205,8 +381,8 @@ def custom_run_api_server_worker_proc(listen_address, sock, args, client_config=
     _original_run_api_server_worker_proc(listen_address, sock, args, client_config, **uvicorn_kwargs)
 
 
-vllm.entrypoints.openai.api_server.init_app_state = custom_init_app_state
-vllm.entrypoints.openai.api_server.build_app = custom_build_app
+vllm.entrypoints.launchers.api_server.entry.init_app_state = custom_init_app_state
+vllm.entrypoints.launchers.api_server.entry.build_app = custom_build_app
 vllm.v1.utils.run_api_server_worker_proc = custom_run_api_server_worker_proc
 
 
@@ -217,25 +393,34 @@ def server(config: InferenceConfig, vllm_extra: dict[str, Any] | None = None):
     import os
 
     from vllm.entrypoints.cli.serve import run_headless, run_multi_api_server
-    from vllm.entrypoints.openai.api_server import run_server
+    from vllm.entrypoints.launchers.api_server.entry import run_server
 
     # Signal worker processes to disable LoRA on MoE layers when LoRA targets don't include experts
     if config.lora_target_modules and not any("expert" in m for m in config.lora_target_modules):
         os.environ["PRIME_NO_MOE_LORA"] = "1"
 
-    namespace = config.to_vllm()
-    if vllm_extra:
-        for key, value in vllm_extra.items():
-            setattr(namespace, key, value)
+    namespace = config.to_vllm(vllm_extra)
 
     parser = FlexibleArgumentParser(description="vLLM OpenAI-Compatible RESTful API server.")
     parser = make_arg_parser(parser)
     args = parser.parse_args(args=[], namespace=namespace)
     assert args is not None
     validate_parsed_serve_args(args)
+    if "PRIME_ELASTIC_CONTEXT" in os.environ:
+        from prime_rl.utils.elastic_execution.serving import unit_listener_contract
+
+        unit_listener_contract(args)  # before vLLM opens any engine, coordinator or event socket
 
     # Set the worker extension class based on the broadcast backend
-    args.worker_extension_cls = WORKER_EXTENSION_CLS[config.weight_broadcast.type]
+    backend = config.weight_broadcast.type
+    if backend == "filesystem" and "PRIME_ELASTIC_CONTEXT" in os.environ:
+        from prime_rl.utils.elastic_execution.context import load_context
+        from prime_rl.utils.elastic_execution.transfer import PROTOCOL as TRANSFER_PROTOCOL
+
+        role_context = load_context()
+        if role_context["role"] == "inference" and role_context.get("transfer_protocol") == TRANSFER_PROTOCOL:
+            backend = "elastic"  # the same filesystem loader, plus the live policy-transfer receiver
+    args.worker_extension_cls = WORKER_EXTENSION_CLS[backend]
 
     if args.headless or args.api_server_count < 1:
         run_headless(args)

@@ -50,7 +50,6 @@ def _peer_rollout(label: str, reward: float, *, system: str = "shared system") -
             sampled=True,
             token_ids=[10],
             mask=[True],
-            finish_reason="tool_calls",
         ),
         vf.MessageNode(
             parent=2,
@@ -73,7 +72,6 @@ def _peer_rollout(label: str, reward: float, *, system: str = "shared system") -
             sampled=True,
             token_ids=[20],
             mask=[True],
-            finish_reason="stop",
         ),
         vf.MessageNode(
             parent=1,
@@ -81,13 +79,19 @@ def _peer_rollout(label: str, reward: float, *, system: str = "shared system") -
             sampled=True,
             token_ids=[30],
             mask=[True],
-            finish_reason="length",
         ),
     ]
     return Rollout(
-        task=vf.Task(idx=0, prompt="shared task"),
+        agent=vf.AgentInfo(config=vf.AgentConfig(), trainable=True),
+        ok=True,
+        task=vf.TraceTask(type="fixture", data=vf.TaskData(idx=0, prompt="shared task")),
         nodes=nodes,
-        rewards={"score": reward},
+        calls=[
+            vf.ModelCall(node=2, finish_reason="tool_calls"),
+            vf.ModelCall(node=5, finish_reason="stop"),
+            vf.ModelCall(node=6, finish_reason="length"),
+        ],
+        rewards={"score": vf.Reward(score=reward)},
         env_name="test-env",
     )
 
@@ -167,7 +171,7 @@ def test_shared_prompt_omission_ignores_private_message_fields():
         rollout.nodes[2].sampled = False
         rollout.nodes[2].token_ids = []
         rollout.nodes[2].mask = []
-        rollout.nodes[2].finish_reason = None
+        rollout.calls = [call for call in rollout.calls if call.node != 2]
         rollout.nodes[3].message = vf.ToolMessage(
             tool_call_id=call_id,
             name="check",
@@ -262,3 +266,16 @@ def test_group_leave_one_out_special_token_escaping_preserves_json_literals():
     payload = _payload(prompt)
     assert payload["schema"] == "prime_rl.loo_group_context.v1"
     assert payload["peers"][0]["nodes"][2]["message"]["content"] == "draft-peer"
+
+
+def test_restricted_recipients_keep_every_peer_and_omit_unresolved_verdicts():
+    rows = [_peer_rollout(label, value) for label, value in [("a", 1.0), ("b", float("nan")), ("c", 0.0)]]
+    rows[1].info["prime_rl_reward"] = {"resolved": False}
+    all_prompts = group_leave_one_out_prompts(rows)
+    selected = group_leave_one_out_prompts(rows, recipients=[2, 0])
+    assert selected == [all_prompts[2], all_prompts[0]]
+    for prompt in selected:
+        payload = _payload(prompt)
+        assert len(payload["peers"]) == 2 and payload["group_size"] == 3
+        assert any(peer["reward"] is None for peer in payload["peers"])
+    assert group_leave_one_out_prompts(rows, recipients=[]) == []

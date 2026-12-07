@@ -1,7 +1,6 @@
 # Smoke test for the RL-entrypoint sft algorithm (hard distillation).
 # The policy inference deployment is launched by the rl entrypoint on GPU 0;
-# the frozen sampling server is started externally by the test fixture (see
-# tests/integration/test_reverse_text_rl_sft.py) on the same GPU. Trainer
+# this historical scenario used a separate frozen sampling server on the same GPU. Trainer
 # takes GPU 1. Training config mirrors `reverse_text/start.toml`.
 
 max_steps = 15

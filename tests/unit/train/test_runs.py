@@ -41,7 +41,9 @@ def create_run_with_config(
             "model": {"name": "test-model"},
             "batch_size": 32,
             "group_size": 4,
-            "env": [{"id": "test-env"}],
+            "env": [
+                {"name": "test-env", "env": {"taskset": {"id": "reverse-text"}, "agent": {"harness": {"id": "null"}}}}
+            ],
             # test-model isn't in MODEL_RENDERER_MAP; use the explicit default renderer.
             "renderer": {"name": "default"},
         }
@@ -202,7 +204,7 @@ def test_config_loading(tmp_path: Path) -> None:
         "batch_size": 32,
         "max_steps": 1000,
         "group_size": 4,
-        "env": [{"id": "test-env"}],
+        "env": [{"name": "test-env", "env": {"taskset": {"id": "reverse-text"}, "agent": {"harness": {"id": "null"}}}}],
         "renderer": {"name": "default"},
     }
     create_run_with_config(tmp_path, "run_test123", config=test_config)
@@ -247,7 +249,7 @@ def test_config_cleanup_on_deletion(tmp_path: Path) -> None:
         "model": {"name": "test-model"},
         "batch_size": 16,
         "group_size": 4,
-        "env": [{"id": "test-env"}],
+        "env": [{"name": "test-env", "env": {"taskset": {"id": "reverse-text"}, "agent": {"harness": {"id": "null"}}}}],
         "renderer": {"name": "default"},
     }
     run_dir = create_run_with_config(tmp_path, "run_delete_me", config=test_config)
@@ -277,8 +279,9 @@ def test_config_invalid(tmp_path: Path) -> None:
     invalid_config = {
         "model": {"name": "test-model"},
         "batch_size": "not-a-number",  # Invalid type
+        "renderer": {"name": "default"},
         "group_size": 4,
-        "env": [{"id": "test-env"}],
+        "env": [{"name": "test-env", "env": {"taskset": {"id": "reverse-text"}, "agent": {"harness": {"id": "null"}}}}],
     }
     run_dir = create_run_with_config(tmp_path, "run_invalid", config=invalid_config)
     config_dir = run_dir / "control"
@@ -295,6 +298,56 @@ def test_config_invalid(tmp_path: Path) -> None:
     assert error_path.exists()
     error_content = error_path.read_text()
     assert "Error parsing orchestrator config" in error_content
+    assert "batch_size" in error_content
+    assert "not-a-number" in error_content
+
+
+def test_replaced_discovery_does_not_inherit_validation_error(tmp_path: Path, monkeypatch) -> None:
+    import tomllib
+
+    from prime_rl.configs.orchestrator import OrchestratorConfig
+    from prime_rl.orchestrator.ckpt import CheckpointManager
+    from prime_rl.orchestrator.orchestrator import Orchestrator
+    from prime_rl.utils.pathing import write_shared_checkpoint_file
+
+    trainer = MultiRunManager(output_dir=tmp_path, max_runs=1)
+    run_dir = create_run_with_config(tmp_path, "run_replaced")
+    discovery = run_dir / "control/orch.toml"
+    settings = {**tomllib.loads(discovery.read_text()), "output_dir": run_dir, "ckpt": {"interval": 1}}
+
+    def producer():
+        orch = Orchestrator.__new__(Orchestrator)
+        orch.config = OrchestratorConfig.model_validate(settings)
+        orch.execution_context = None
+        orch.ckpt_manager = CheckpointManager(run_dir, orch.config.ckpt)
+        return orch
+
+    first, replacement = producer(), producer()
+    first.publish_discovery()
+    initial = discovery.read_text()
+    rejection = "Temporary tenant rank limit"
+    trainer.register_config_validation_hook(lambda _: (not rejection, rejection))
+    with monkeypatch.context() as patch:
+        # Publish the same settings after validation and before its diagnostic is installed.
+        def late_error(path, data):
+            replacement.publish_discovery()
+            write_shared_checkpoint_file(path, data)
+
+        patch.setattr("prime_rl.trainer.runs.write_shared_checkpoint_file", late_error)
+        assert trainer.get_orchestrator_config(run_dir.name) is None
+    assert rejection in (discovery.parent / "config_validation_error.txt").read_text()
+    live = replacement.ckpt_manager
+    live.check_admission()
+    current = discovery.read_text()
+    assert current != initial and tomllib.loads(current) == tomllib.loads(initial)
+    rejection = ""
+    assert trainer.get_orchestrator_config(run_dir.name).model.name == "test-model"
+    rejection = "Current tenant rank limit"
+    assert trainer.get_orchestrator_config(run_dir.name) is None
+    live.next_admission_check = 0
+    with pytest.raises(RuntimeError, match="Current tenant rank limit"):
+        live.check_admission()
+    assert not (run_dir / ".checkpoint-attempt").exists()
 
 
 def test_evict_run_writes_file(tmp_path: Path) -> None:

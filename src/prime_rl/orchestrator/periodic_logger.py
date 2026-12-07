@@ -24,15 +24,17 @@ class PeriodicLogger:
         metric_keys: list[str],
         interval: float,
         wandb_enabled: bool,
+        sink: Callable[[dict[str, float], float], None] | None = None,
     ) -> None:
         self.name = name
         self.collect = collect
         self.interval = interval
         self.wandb_enabled = wandb_enabled
+        self.sink = sink
         self.task: asyncio.Task | None = None
         self.stopped = asyncio.Event()
 
-        if self.wandb_enabled:
+        if self.wandb_enabled and self.sink is None:
             for key in metric_keys:
                 wandb.define_metric(key, step_metric="_timestamp")
 
@@ -53,12 +55,24 @@ class PeriodicLogger:
     def emit(self) -> None:
         body, payload = self.collect()
         get_logger().info(body)
-        if self.wandb_enabled and payload:
+        if self.sink is not None and payload:
+            self.sink(payload, time.time())
+        elif self.wandb_enabled and payload:
             payload["_timestamp"] = time.time()
             wandb.log(payload)
+
+    def raise_if_failed(self) -> None:
+        """Let the owning pipeline observe a failed canonical collection task."""
+        if self.task is not None and self.task.done() and not self.task.cancelled():
+            self.task.result()
 
     async def stop(self) -> None:
         self.stopped.set()
         if self.task is not None:
             await safe_cancel(self.task)
-            self.task = None
+            try:
+                if self.sink is not None:
+                    self.raise_if_failed()
+                    self.emit()
+            finally:
+                self.task = None

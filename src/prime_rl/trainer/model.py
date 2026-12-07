@@ -2,7 +2,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 # Disable transformers hub kernel interception by default. The `kernels` package, when installed,
 # causes transformers to auto-replace modules (e.g. mamba-ssm) with hub kernel versions that may
@@ -26,7 +26,13 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, Genera
 from transformers.tokenization_utils import PreTrainedTokenizer
 from transformers.utils.import_utils import is_flash_attn_3_available
 
-from prime_rl.configs.trainer import ActivationCheckpointConfig, CompileConfig, ModelConfig, TokenizerConfig
+from prime_rl.configs.trainer import (
+    ActivationCheckpointConfig,
+    CompileConfig,
+    ModelConfig,
+    TokenizerConfig,
+    TrainerConfig,
+)
 from prime_rl.trainer.distributed import DeepEPExpertParallel
 from prime_rl.trainer.lora import apply_lora_to_model, freeze_all_except_lora_and_specified, strip_lora_from_state_dict
 from prime_rl.trainer.models import (
@@ -42,19 +48,33 @@ from prime_rl.trainer.models.layers.checkpointing import (
     get_supported_targets,
     set_selective_activation_checkpointing,
     supports_selective_activation_checkpointing,
+    uses_dropout,
 )
 from prime_rl.trainer.models.layers.fp8_linear import replace_linear_with_fp8_blockwise_linear
-from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
+from prime_rl.trainer.models.layers.lm_head import FusedOutputLinear, inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import LatentMoE, MoE, TokenChoiceTopKRouter
+from prime_rl.trainer.packed_prefix import PackedPrefix, PrefixModelGeometry
 from prime_rl.trainer.parallel_dims import ParallelDims
+from prime_rl.trainer.qwen3_moe_variants import qwen3_moe_impl
 from prime_rl.trainer.weights import (
-    load_state_dict,
+    ensure_converted_weights,
     load_state_dict_keys,
-    save_state_dict,
+    prepare_managed_conversion,
 )
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.sequence import get_cu_seqlens_from_position_ids
+from prime_rl.utils.sequence import (
+    VALIDATED_FA4_VERSION,
+    VARLEN_ATTENTION,
+    PackedContextParallel,
+    PackedSequenceMetadata,
+    get_cu_seqlens_from_position_ids,
+    model_supports_sequence_packing,
+    qwen35_delta_requires_single_sequence,
+    qwen35_dense_fa4_qualified,
+    select_attn_implementation,
+    validate_olmicro_context_parallelism,
+)
 from prime_rl.utils.utils import format_time
 from prime_rl.utils.vlm import get_language_model, get_vision_encoder, is_vlm_architecture
 
@@ -115,6 +135,8 @@ def _patch_qwen3_5_text_position_ids():
         if "decoder_layer" in source and "position_ids=text_position_ids" in source.split("decoder_layer")[-1]:
             continue  # already fixed upstream
 
+        if getattr(decoder_layer_cls.forward, "_prl_position_ids_patched", False):
+            continue
         _original_forward = decoder_layer_cls.forward
 
         def _make_patched_forward(original):
@@ -123,6 +145,7 @@ def _patch_qwen3_5_text_position_ids():
                     position_ids = position_ids[0]
                 return original(self, hidden_states, position_ids=position_ids, **kwargs)
 
+            _patched_forward._prl_position_ids_patched = True
             return _patched_forward
 
         decoder_layer_cls.forward = _make_patched_forward(_original_forward)
@@ -144,13 +167,39 @@ def _patch_qwen3_5_linear_attn_varlen():
         apply_mask_to_padding_states,
     )
 
+    from prime_rl.trainer.models.layers.packed_conv import packed_causal_conv1d
+    from prime_rl.trainer.packed_prefix import QWEN35_GDN_CHUNK_SIZE
+
     if getattr(Qwen3_5GatedDeltaNet.forward, "_prl_varlen_patched", False):
         return
 
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Attention
+
+    original_attention = Qwen3_5Attention.forward
+
+    def _attention_forward(
+        self,
+        hidden_states,
+        position_embeddings,
+        attention_mask=None,
+        past_key_values=None,
+        *,
+        binary_layout=None,
+        **kwargs,
+    ):
+        if binary_layout is not None:
+            from prime_rl.trainer.qwen35_prefix import binary_qwen_attention
+
+            return binary_qwen_attention(self, hidden_states, position_embeddings, binary_layout)
+        return original_attention(
+            self, hidden_states, position_embeddings, attention_mask, past_key_values=past_key_values, **kwargs
+        )
+
+    Qwen3_5Attention.forward = _attention_forward
     _gdn_orig = Qwen3_5GatedDeltaNet.forward
 
-    def _gdn_forward(self, hidden_states, cache_params=None, attention_mask=None, cu_seqlens=None):
-        if cu_seqlens is None or cache_params is not None:
+    def _gdn_forward(self, hidden_states, cache_params=None, attention_mask=None, cu_seqlens=None, prefix_layout=None):
+        if (cu_seqlens is None and prefix_layout is None) or cache_params is not None:
             return _gdn_orig(self, hidden_states, cache_params=cache_params, attention_mask=attention_mask)
 
         hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
@@ -161,13 +210,23 @@ def _patch_qwen3_5_linear_attn_varlen():
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
-        if self.causal_conv1d_fn is not None:
+        conv_fn = getattr(self, "causal_conv1d_fn", None)
+        if prefix_layout is not None:
+            if prefix_layout.ordered_judge_gradients:
+                from prime_rl.trainer.qwen35_prefix import SharedConvHalo
+
+                tape = SharedConvHalo.apply(mixed_qkv, prefix_layout, self.conv1d.kernel_size[0] - 1)
+            else:
+                tape = F.pad(mixed_qkv, (0, 1)).index_select(2, prefix_layout.conv_tape)
+            mixed_qkv = packed_causal_conv1d(tape, self.conv1d, prefix_layout.conv_offsets)
+            mixed_qkv = mixed_qkv.index_select(2, prefix_layout.conv_outputs)
+        elif conv_fn is not None:
             seg_lens = cu_seqlens[1:] - cu_seqlens[:-1]
             seq_idx = torch.repeat_interleave(
                 torch.arange(seg_lens.numel(), dtype=torch.int32, device=hidden_states.device),
                 seg_lens,
             ).unsqueeze(0)
-            mixed_qkv = self.causal_conv1d_fn(
+            mixed_qkv = conv_fn(
                 x=mixed_qkv,
                 weight=self.conv1d.weight.squeeze(1),
                 bias=self.conv1d.bias,
@@ -175,15 +234,7 @@ def _patch_qwen3_5_linear_attn_varlen():
                 seq_idx=seq_idx,
             )
         else:
-            # Per-segment conv1d so the kernel-1 left pad only draws from within each sequence.
-            cu = cu_seqlens.tolist()
-            conv_outs = []
-            for i in range(len(cu) - 1):
-                s, e = cu[i], cu[i + 1]
-                if s == e:
-                    continue
-                conv_outs.append(self.conv1d(mixed_qkv[:, :, s:e])[:, :, : e - s])
-            mixed_qkv = F.silu(torch.cat(conv_outs, dim=-1))
+            mixed_qkv = packed_causal_conv1d(mixed_qkv, self.conv1d, cu_seqlens)
 
         mixed_qkv = mixed_qkv.transpose(1, 2)
         query, key, value = torch.split(mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
@@ -197,17 +248,27 @@ def _patch_qwen3_5_linear_attn_varlen():
             query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
             key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
 
-        core_attn_out, _ = self.chunk_gated_delta_rule(
-            query,
-            key,
-            value,
-            g=g,
-            beta=beta,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=True,
-            cu_seqlens=cu_seqlens,
-        )
+        # Transformers 5.19 moved kernel attributes to module-level dispatch.
+        # Use the pinned FLA differentiable packed kernel directly for training.
+        if prefix_layout is not None:
+            from prime_rl.trainer.qwen35_prefix import prefix_delta_rule
+
+            core_attn_out = prefix_delta_rule(query, key, value, g, beta, prefix_layout)
+        else:
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+            core_attn_out, _ = chunk_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                initial_state=None,
+                output_final_state=False,
+                chunk_size=QWEN35_GDN_CHUNK_SIZE,
+                use_qk_l2norm_in_kernel=True,
+                cu_seqlens=cu_seqlens,
+            )
 
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)
@@ -228,11 +289,14 @@ def _patch_qwen3_5_linear_attn_varlen():
         position_ids=None,
         past_key_values=None,
         cu_seqlens=None,
+        prefix_layout=None,
         **kwargs,
     ):
         if position_ids is not None and position_ids.ndim == 3:
             position_ids = position_ids[0]
-        if self.layer_type != "linear_attention":
+        if getattr(self, "block_type", getattr(self, "layer_type", None)) != "linear_attention":
+            if prefix_layout is not None:
+                kwargs["binary_layout"] = prefix_layout
             return _dec_orig(
                 self,
                 hidden_states,
@@ -248,8 +312,9 @@ def _patch_qwen3_5_linear_attn_varlen():
         hidden_states = self.linear_attn(
             hidden_states=hidden_states,
             cache_params=past_key_values,
-            attention_mask=attention_mask,
+            attention_mask=None if prefix_layout is not None else attention_mask,
             cu_seqlens=cu_seqlens,
+            prefix_layout=prefix_layout,
         )
         hidden_states = residual + hidden_states
         residual = hidden_states
@@ -272,12 +337,45 @@ def _patch_qwen3_5_linear_attn_varlen():
         **kwargs,
     ):
         attn_impl = getattr(self.config, "_attn_implementation", None)
+        stable_packing = getattr(self, "_prime_stable_packing", False)
+        if stable_packing and (
+            position_ids is None or past_key_values is not None or attention_mask is not None or use_cache
+        ):
+            raise ValueError("Stable Qwen packing requires explicit positions and uncached, padding-free training")
+        prefix_layout = kwargs.pop("prefix_layout", None)
+        if prefix_layout is not None:
+            # Hugging Face's pretrained loader can leave the RL actor in eval mode with autograd enabled.
+            if not self.training and (not torch.is_grad_enabled() or self.config.attention_dropout):
+                raise ValueError("Shared-prefix backward requires gradients and zero dropout on an eval-mode actor")
+            if not stable_packing or kwargs or position_ids.ndim != 2:
+                raise ValueError("Shared-prefix forward requires plain packed policy inputs")
+            from prime_rl.trainer.qwen35_prefix import prefix_text_forward
+
+            return prefix_text_forward(self, prefix_layout, input_ids, inputs_embeds, position_ids)
         cu_seqlens = None
-        if attn_impl in ("flash_attention_2", "flash_attention_3", "fa4") and position_ids is not None:
+        if attn_impl in VARLEN_ATTENTION and position_ids is not None:
             pids = position_ids
             if pids.ndim == 3:
                 pids = pids[0]
-            cu_seqlens, _ = get_cu_seqlens_from_position_ids(pids)
+            cu_seqlens, max_length = get_cu_seqlens_from_position_ids(pids)
+            if stable_packing:
+                if pids.ndim != 2 or pids.shape[0] != 1 or pids[0, 0] != 0:
+                    raise ValueError("Stable Qwen packing requires batch-one positions starting at zero")
+                if not ((pids[:, 1:] == pids[:, :-1] + 1) | (pids[:, 1:] == 0)).all():
+                    raise ValueError("Stable Qwen packing requires contiguous positions within each sequence")
+                # Force the same varlen path (FA2 or HF FA4) for singleton and
+                # packed inputs. Otherwise HF dispatches the former to a different
+                # kernel whose BF16 rounding can drift through later layers.
+                kwargs.update(
+                    cu_seq_lens_q=cu_seqlens,
+                    cu_seq_lens_k=cu_seqlens,
+                    max_length_q=max_length,
+                    max_length_k=max_length,
+                    # Repeated BF16 backward must not depend on atomic
+                    # accumulation order, especially under opposing credit.
+                    # FA3 has no deterministic backward at head_dim 256.
+                    deterministic=True,
+                )
         kwargs["cu_seqlens"] = cu_seqlens
         return _text_orig(
             self,
@@ -352,26 +450,31 @@ def freeze_moe_router(model: nn.Module) -> None:
 
 
 def apply_fp32_moe_router(model: nn.Module) -> None:
-    """Cast MoE router gates to fp32 so routing runs in fp32 in forward and backward.
+    """Enable FP32 routing and record the critic state that must retain FP32 when published.
 
-    The FSDP bf16 cast exemption is applied separately in `setup_fsdp`.
+    The trainer applies the matching FSDP mixed precision policy in setup_fsdp.
     """
-    logger = get_logger()
-    language_model = get_language_model(model)
+    critic = model if isinstance(model, ValueFunctionModel) else None
+    root = critic if critic is not None else get_language_model(model)
+    keys = set()
     num_routers = 0
+    for name, mlp in root.named_modules():
+        if not isinstance(mlp, (MoE, LatentMoE)):
+            continue
+        mlp.router.to(torch.float32)
+        if isinstance(mlp.router, TokenChoiceTopKRouter):
+            mlp.router.fp32_gate = True
+        if critic is not None:
+            keys.update(f"{name}.router.{key}" for key in mlp.router.state_dict())
+            if mlp.expert_bias is not None:
+                mlp.expert_bias = mlp.expert_bias.float()
+                keys.add(f"{name}.expert_bias")
+        num_routers += 1
 
-    for layer in language_model.layers:
-        mlp = layer.mlp if hasattr(layer, "mlp") else layer.feed_forward if hasattr(layer, "feed_forward") else None
-        if isinstance(mlp, (MoE, LatentMoE)):
-            mlp.router.to(torch.float32)
-            if isinstance(mlp.router, TokenChoiceTopKRouter):
-                mlp.router.fp32_gate = True
-            num_routers += 1
-
-    # No-op for non-MoE and HF-impl models: moe_router_dtype='float32' is the default,
-    # so absence of custom-impl MoE routers is the common case, not an error.
-    if num_routers > 0:
-        logger.info(f"Running {num_routers} MoE router gates in fp32")
+    if critic is not None:
+        critic.fp32_router_state_keys = frozenset(keys)
+    if num_routers:
+        get_logger().info(f"Running {num_routers} MoE router gates in fp32")
 
 
 def freeze_sparse_indexer(model: nn.Module) -> None:
@@ -472,12 +575,16 @@ def get_load_balance_stats(
 class ValueFunctionModel(nn.Module):
     """Text language-model backbone with its token logits replaced by a value head."""
 
+    fp32_router_state_keys: frozenset[str] = frozenset()
+
     def __init__(self, causal_lm: nn.Module, output_size: int):
         super().__init__()
         self.config = causal_lm.config
         self._prime_conversion_cls = type(causal_lm) if isinstance(causal_lm, PreTrainedModelPrimeRL) else None
         self._is_vlm = getattr(causal_lm, "_is_vlm", False)
         self.model = get_language_model(causal_lm)
+        # Critic checkpoints call the backbone "model"; the pretrained HF model owns its source name.
+        self._hf_backbone_path = next(name for name, module in causal_lm.named_modules() if module is self.model)
         text_config = self.config.get_text_config() if hasattr(self.config, "get_text_config") else self.config
         old_head = causal_lm.lm_head
         self.value_head = nn.Linear(
@@ -487,17 +594,34 @@ class ValueFunctionModel(nn.Module):
             dtype=old_head.weight.dtype,
         )
 
+    def pretrained_backbone_state(self, state: dict, snapshot_path: Path) -> dict:
+        """Return load destinations for the pretrained backbone. The value head starts fresh."""
+        state = {key: value for key, value in state.items() if not key.startswith("value_head.")}
+        if self._prime_conversion_cls is not None or self._hf_backbone_path == "model":
+            return state
+        # Full VLM snapshots keep the text module nested. Older text-only snapshots
+        # may already use critic names. Choose a complete namespace before DCP loads.
+        keys = set(load_state_dict_keys(snapshot_path))
+        nested = {f"{self._hf_backbone_path}.{key.removeprefix('model.')}": value for key, value in state.items()}
+        if nested.keys() <= keys:
+            return nested
+        if state.keys() <= keys:
+            return state
+        raise ValueError(
+            f"Pretrained snapshot lacks a complete critic backbone at {self._hf_backbone_path!r} or 'model'"
+        )
+
     def init_value_head(self) -> None:
         self.value_head.reset_parameters()
 
     @property
     def supports_packed_sequences(self) -> bool:
         """Whether reset position IDs create true varlen attention boundaries."""
-        return self._prime_conversion_cls is not None and self.config._attn_implementation in {
-            "flash_attention_2",
-            "flash_attention_3",
-            "fa4",
-        }
+        return self._prime_conversion_cls is not None and model_supports_sequence_packing(self)
+
+    @property
+    def supports_packed_sequence_metadata(self) -> bool:
+        return bool(getattr(self._prime_conversion_cls, "supports_packed_sequence_metadata", False))
 
     def init_buffers_post_meta(self) -> None:
         if self._prime_conversion_cls is not None:
@@ -509,8 +633,14 @@ class ValueFunctionModel(nn.Module):
         self,
         input_ids: Int[Tensor, "batch seq"],
         position_ids: Int[Tensor, "batch seq"],
+        packing_metadata: PackedSequenceMetadata | None = None,
     ) -> Float[Tensor, "batch seq output"]:
-        outputs = self.model(input_ids=input_ids, position_ids=position_ids)
+        kwargs = {}
+        if packing_metadata is not None:
+            if not model_supports_packed_sequence_metadata(self):
+                raise ValueError("This value backbone does not support explicit packing metadata")
+            kwargs["packing_metadata"] = packing_metadata
+        outputs = self.model(input_ids=input_ids, position_ids=position_ids, **kwargs)
         hidden_states = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
         return self.value_head(hidden_states).float()
 
@@ -522,32 +652,51 @@ def get_value_model(
     device: torch.device,
     dtype: torch.dtype,
 ) -> ValueFunctionModel:
-    model = ValueFunctionModel(get_model(config, device=device, dtype=dtype), output_size)
+    """Build a dedicated critic serving copy in its selected precision."""
+    # The trainer's FP8 option also controls grouped expert GEMMs at model construction.
+    serving_config = config.model_copy(update={"fp8": False})
+    model = ValueFunctionModel(get_model(serving_config, device=device, dtype=dtype), output_size)
     model.init_value_head()
+    if config.moe_router_dtype == "float32":
+        apply_fp32_moe_router(model)
     return model
 
 
 def get_model(
-    config: ModelConfig, device: torch.device = torch.device("cpu"), dtype: torch.dtype = torch.bfloat16
+    config: ModelConfig,
+    device: torch.device = torch.device("cpu"),
+    dtype: torch.dtype = torch.bfloat16,
+    *,
+    checkpoint_source_attn: str | None = None,
 ) -> nn.Module:
     logger = get_logger()
+    _reject_legacy_fa4(config)
     logger.info(
         f"Loading model config (name={config.name}, attn={config.attn}, trust_remote_code={config.trust_remote_code})"
     )
 
     is_vlm_training = config.vlm is not None
 
-    if "Qwen3.5" in config.name or "qwen3_5" in config.name.lower():
-        _patch_qwen3_5_text_position_ids()
-        _patch_qwen3_5_moe_conversion_mapping()
-        _patch_qwen3_5_linear_attn_varlen()
-
+    # The only HF config load: ``auto`` is resolved against this config, not a second read.
     model_config = cast(
         PretrainedConfig,
         AutoConfig.from_pretrained(
-            config.name, attn_implementation=config.attn, trust_remote_code=config.trust_remote_code
+            config.name,
+            attn_implementation=None if config.attn == "auto" else config.attn,
+            trust_remote_code=config.trust_remote_code,
         ),
     )
+    resolved = resolve_attn_implementation(config, model_config)
+    if resolved.attn != config.attn:
+        # HF's setter also updates every sub-config, as from_pretrained(attn_implementation=...) does.
+        model_config._attn_implementation = resolved.attn
+    config = resolved
+    validate_olmicro_context_parallelism(getattr(model_config, "model_type", None), cp=config.cp)
+    qwen35_single_sequence = False
+    if getattr(model_config, "model_type", "").startswith("qwen3_5"):
+        qwen35_single_sequence = qwen35_delta_requires_single_sequence(
+            model_config.to_dict(), impl=config.impl, cp=config.cp, cp_style=config.cp_style, vlm=is_vlm_training
+        )
     model_config.use_cache = False
     is_vlm_arch = is_vlm_architecture(model_config)
 
@@ -575,11 +724,11 @@ def get_model(
 
         _hub_kernels._kernels_enabled = True
 
-    # Fallback Qwen3.5 patch detection from loaded config model_type
-    if getattr(model_config, "model_type", "").startswith("qwen3_5_moe"):
-        _patch_qwen3_5_text_position_ids()
+    if getattr(model_config, "model_type", "").startswith("qwen3_5"):
         _patch_qwen3_5_moe_conversion_mapping()
-        _patch_qwen3_5_linear_attn_varlen()
+        if config.cp == 1:
+            _patch_qwen3_5_text_position_ids()
+            _patch_qwen3_5_linear_attn_varlen()
     for subconfig_key in getattr(model_config, "sub_configs", {}):
         subconfig = getattr(model_config, subconfig_key, None)
         if subconfig is not None and hasattr(subconfig, "use_cache"):
@@ -655,7 +804,12 @@ def get_model(
 
     # Determine the implementation to use
     custom_vlm_cls = get_custom_vlm_cls(model_config) if is_vlm_arch else None
-    if config.impl == "auto":
+    if model_config.model_type == "qwen3_moe":
+        # The checkpoint verifier may substitute SDPA only to instantiate state on CPU.
+        # Its owner and expert parameter names must still match the training implementation.
+        impl_to_use = qwen3_moe_impl(model_config, config, attn=checkpoint_source_attn or config.attn)
+        logger.info(f"Selected Qwen3-MoE implementation: {impl_to_use}")
+    elif config.impl == "auto":
         if is_vlm_arch:
             impl_to_use = "custom" if custom_vlm_cls is not None else "hf"
         else:
@@ -701,6 +855,19 @@ def get_model(
             logger.info(f"Moving model {config.name} to {device}")
             model.to(device)
     logger.debug(f"Loaded model {config.name} in {time.perf_counter() - load_model_start_time:.2f} seconds")
+
+    if config.cp > 1 and config.cp_style == "ulysses" and not is_vlm_training:
+        text_type = model_config.get_text_config().model_type
+        if text_type == "qwen3_5_text":
+            from prime_rl.trainer.models.layers.qwen35_cp_dense import install_dense_qwen35_cp
+
+            install_dense_qwen35_cp(model)
+            model.supports_packed_context_parallel = True
+        elif text_type == "qwen3_5_moe_text" and impl_to_use == "custom":
+            model.supports_packed_context_parallel = True
+
+    if qwen35_single_sequence or (model_config.model_type == "olmicro" and impl_to_use == "hf"):
+        model.requires_single_sequence = True
 
     # For VLM models, optionally freeze the vision encoder
     if is_vlm_training and config.vlm.freeze_vision_encoder:
@@ -872,6 +1039,24 @@ def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDim
                 transformer_block.set_modules_to_backward_prefetch([embed_module])
 
 
+def _materialize_validation_model(model, *, device):
+    # Module.to_empty may replace a shared parameter once per module. Preserve
+    # actual pre-shard aliases and the native model's declared embedding tie.
+    first, aliases = {}, []
+    for name, param in model.named_parameters(remove_duplicate=False):
+        canonical = first.setdefault(id(param), name)
+        if canonical != name:
+            aliases.append((name, canonical))
+    model.to_empty(device=device)
+    for name, canonical in aliases:
+        target = model.get_parameter(canonical)
+        if model.get_parameter(name) is not target:
+            parent, _, attr = name.rpartition(".")
+            setattr(model.get_submodule(parent), attr, target)
+    if isinstance(model, PreTrainedModelPrimeRL) and model.config.tie_word_embeddings:
+        model.tie_weights()
+
+
 def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims):
     device = "cpu" if config.fsdp_cpu_offload else "cuda"
     model.to_empty(device=device)
@@ -912,23 +1097,19 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
 
     if prime_conversion_cls is not None:
         snapshot_keys = dict.fromkeys(load_state_dict_keys(snapshot_path))
-        model_keys = dict.fromkeys(key for key in model.state_dict() if not key.startswith("value_head."))
+        model_keys = dict.fromkeys(
+            key for key in strip_lora_from_state_dict(model.state_dict()) if not key.startswith("value_head.")
+        )
 
+        target_format = None
         if prime_conversion_cls.is_hf_state_dict(snapshot_keys) and prime_conversion_cls.is_prime_state_dict(
             model_keys
         ):
             logger.warning(
                 "Found HF weight format in snapshot state dict and PrimeRL weight format in model state dict. Trying to auto-convert..."
             )
-            snapshot_path = snapshot_path / "prime"
-            if not snapshot_path.exists() and get_world().is_master:
-                logger.debug(
-                    f"Converting snapshot state dict to PrimeRL format and saving to {snapshot_path} on master rank. This is a one-time operation."
-                )
-                snapshot_state_dict = load_state_dict(snapshot_path.parent)
-                prime_conversion_cls.convert_to_prime(snapshot_state_dict)
-                save_state_dict(snapshot_state_dict, snapshot_path)
-                del snapshot_state_dict
+            target_format = "prime"
+            converter = prime_conversion_cls.convert_to_prime
 
         elif prime_conversion_cls.is_prime_state_dict(snapshot_keys) and prime_conversion_cls.is_hf_state_dict(
             model_keys
@@ -936,15 +1117,25 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
             logger.warning(
                 "Found PrimeRL weight format in snapshot state dict and HF weight format in model state dict. Trying to auto-convert..."
             )
-            snapshot_path = snapshot_path / "hf"
-            if not snapshot_path.exists() and get_world().is_master:
-                logger.debug(
-                    f"Converting snapshot state dict to HF format and saving to {snapshot_path} on master rank. This is a one-time operation."
+            target_format = "hf"
+            converter = prime_conversion_cls.convert_to_hf
+
+        if target_format is not None:
+            required_keys = set(model_keys)
+            if "lm_head.weight" in snapshot_keys:
+                # The critic shares the policy's base cache even though it
+                # replaces the language-model head with its own value head.
+                required_keys.add("lm_head.weight")
+            elif model.config.tie_word_embeddings:
+                required_keys.discard("lm_head.weight")
+            if "PRIME_ELASTIC_CONTEXT" not in os.environ:
+                if get_world().is_master:
+                    ensure_converted_weights(snapshot_path, target_format, converter, required_keys)
+                snapshot_path = snapshot_path / target_format
+            else:
+                snapshot_path = prepare_managed_conversion(
+                    snapshot_path, target_format, converter, required_keys, is_master=get_world().is_master
                 )
-                snapshot_state_dict = load_state_dict(snapshot_path.parent)
-                prime_conversion_cls.convert_to_hf(snapshot_state_dict)
-                save_state_dict(snapshot_state_dict, snapshot_path)
-                del snapshot_state_dict
 
     # All ranks wait for master rank to finish conversion
     torch.distributed.barrier()
@@ -954,7 +1145,7 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
     state_dict = model.state_dict()
     state_dict = strip_lora_from_state_dict(state_dict)
     if isinstance(model, ValueFunctionModel):
-        state_dict = {key: value for key, value in state_dict.items() if not key.startswith("value_head.")}
+        state_dict = model.pretrained_backbone_state(state_dict, snapshot_path)
     if model.config.tie_word_embeddings and "lm_head.weight" in state_dict:
         del state_dict["lm_head.weight"]
     dcp_load(
@@ -1041,7 +1232,7 @@ def fix_model_post_empty(model: nn.Module):
                 if rotary_emb.rope_type != "default"
                 else rotary_emb.compute_default_rope_parameters
             )
-        inv_freq, rotary_emb.attention_scaling = rope_init_fn(rotary_emb.config, rotary_emb.inv_freq.device)
+        inv_freq, rotary_emb.attention_scaling = rope_init_fn(rotary_emb.config, device=rotary_emb.inv_freq.device)
         rotary_emb.inv_freq.copy_(inv_freq)
         if "model.rotary_emb.original_inv_freq" in buffer_names:
             rotary_emb.original_inv_freq.copy_(inv_freq)
@@ -1049,7 +1240,7 @@ def fix_model_post_empty(model: nn.Module):
     if "model.rotary_emb_local.inv_freq" in buffer_names:
         rotary_emb_local = model.model.rotary_emb_local
         inv_freq_local, rotary_emb_local.attention_scaling = rotary_emb_local.rope_init_fn(
-            rotary_emb_local.config, rotary_emb_local.inv_freq.device
+            rotary_emb_local.config, device=rotary_emb_local.inv_freq.device
         )
         rotary_emb_local.inv_freq.copy_(inv_freq_local)
     # Gemma3 embed_scale (scalar computed from hidden_size)
@@ -1084,7 +1275,10 @@ def apply_ac(model: nn.Module, ac_config: ActivationCheckpointConfig):
         else:
             if ac_config.mode == "selective":
                 fallback_layer_types.add(type(transformer_block).__name__)
-            transformer_block = checkpoint_wrapper(transformer_block, preserve_rng_state=False)
+            # HF blocks can contain arbitrary stochastic operations, including functional
+            # dropout with no nn.Dropout child. Only skip replay for our deterministic blocks.
+            preserve_rng = not isinstance(model, PreTrainedModelPrimeRL) or uses_dropout(transformer_block)
+            transformer_block = checkpoint_wrapper(transformer_block, preserve_rng_state=preserve_rng)
             full_layers += 1
 
         language_model.layers.register_module(layer_name, transformer_block)
@@ -1120,20 +1314,26 @@ def apply_compile(model: nn.Module, compile_config: CompileConfig):
     get_logger().info(f"Compiled {len(language_model.layers)} layers (fullgraph={compile_config.fullgraph})")
 
 
-def apply_ep(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims):
+def _expert_layers_for_degree(model: nn.Module, degree: int):
     language_model = get_language_model(model)
-    for transformer_block in language_model.layers:
-        block_mlp = getattr(transformer_block, "mlp", None)
-        if block_mlp is not None and isinstance(block_mlp, (MoE, LatentMoE)):
-            if config.ep_comm_backend == "torch":
-                parallelize_plan = ExpertParallel()
-            else:
-                parallelize_plan = DeepEPExpertParallel()
-            parallelize_module(
-                block_mlp.experts,
-                device_mesh=parallel_dims.get_mesh("ep"),
-                parallelize_plan=parallelize_plan,
-            )
+    expert_layers = [
+        layer.mlp.experts
+        for layer in language_model.layers
+        if isinstance(getattr(layer, "mlp", None), (MoE, LatentMoE))
+    ]
+    if not expert_layers:
+        raise ValueError(f"EP degree {degree} requires a model with native expert-parallel layers")
+    for experts in expert_layers:
+        if experts.num_experts % degree:
+            raise ValueError(f"EP degree {degree} must divide the number of routed experts ({experts.num_experts})")
+    return expert_layers
+
+
+def apply_ep(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims):
+    expert_layers = _expert_layers_for_degree(model, parallel_dims.ep)
+    plan = ExpertParallel if config.ep_comm_backend == "torch" else DeepEPExpertParallel
+    for experts in expert_layers:
+        parallelize_module(experts, device_mesh=parallel_dims.get_mesh("ep"), parallelize_plan=plan())
 
 
 def _move_buffers_to_cuda(model: nn.Module, config: ModelConfig) -> None:
@@ -1152,66 +1352,138 @@ def _reset_runtime_moe_buffers(model: nn.Module) -> None:
 
 
 def _validate_flash_attn_4_installed() -> None:
-    """Validate that flash-attn-cute is installed and not overwritten by flash-attn.
+    """Check that the FA4 varlen entrypoint is defined in flash-attn-4's own recorded file."""
+    import inspect
 
-    Both flash-attn and flash-attn-cute ship a `flash_attn.cute` sub-package.
-    When both extras are installed, the older stub from flash-attn can shadow the
-    real implementation.  We detect this by checking the line count of the interface
-    module (the real one is >1000 lines).
+    from flash_attn.cute.interface import flash_attn_varlen_func
+
+    from prime_rl.utils.fa4_install import verified_fa4_interface
+
+    expected = verified_fa4_interface().resolve()
+    if Path(inspect.getsourcefile(inspect.unwrap(flash_attn_varlen_func))).resolve() != expected:
+        raise ValueError(f"flash_attn.cute.interface is not imported from flash-attn-4 ({expected})")
+
+
+def _fa4_install_status() -> tuple[str | None, str | None]:
+    """``(version, None)`` for a usable flash-attn-4, else ``(None, reason)``."""
+    import importlib.metadata
+
+    try:
+        version = importlib.metadata.version("flash-attn-4")
+    except importlib.metadata.PackageNotFoundError:
+        return None, "flash-attn-4 is not installed"
+    try:
+        _validate_flash_attn_4_installed()
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        # Importing flash_attn.cute loads CUDA libraries, so a broken or foreign host
+        # raises OSError/RuntimeError here rather than ImportError.
+        return None, f"flash-attn-4 {version} is unusable ({type(exc).__name__}: {exc})"
+    return version, None
+
+
+def resolve_attn_implementation(config: ModelConfig, model_config: PretrainedConfig) -> ModelConfig:
+    """Resolve ``attn='auto'`` and check explicit HF FA4, using the HF config `get_model` loaded.
+
+    Returns a copy with a concrete kernel; the caller's config is not modified, so
+    serialized configs keep ``auto``. Explicit kernels other than FA4 pass through.
     """
-    import flash_attn.cute.interface as fa4_interface
+    if config.attn not in ("auto", "flash_attention_4"):
+        return config
+    capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+    qualified = qwen35_dense_fa4_qualified(
+        model_config.to_dict(),
+        impl=config.impl,
+        cp=config.cp,
+        cp_style=config.cp_style,
+        vlm=config.vlm is not None,
+        capability=capability,
+    )
+    logger = get_logger()
+    if config.attn == "flash_attention_4":
+        if not qualified:
+            raise ValueError(
+                "attn='flash_attention_4' is validated only for HF dense Qwen3.5 (head_dim 256), local or Ulysses attention, "
+                f"text-only, on SM90 (detected capability {capability}). Use 'auto' or an explicit FA2/FA3."
+            )
+        version, problem = _fa4_install_status()
+        if version is None:
+            raise ValueError(
+                f"attn='flash_attention_4' requires the flash-attn-4 extra ({problem}): "
+                "`uv sync --locked --extra flash-attn-4` (Linux x86_64; scripts/install.sh installs it)"
+            )
+        if version != VALIDATED_FA4_VERSION:
+            logger.warning(f"flash-attn-4 {version} is installed; only {VALIDATED_FA4_VERSION} is validated")
+        return config
+    stable = config.qwen3_5_stable_packing
+    # Ordinary HF CP uses FA2. The dense stable-packing path can use deterministic FA4.
+    qualified = qualified and (config.cp == 1 or stable)
+    fa4_version, fa4_problem = _fa4_install_status() if qualified and stable else (None, None)
+    fa3_available = qualified and not stable and is_flash_attn_3_available()
+    resolved = select_attn_implementation(
+        qualified=qualified, stable_packing=stable, fa3_available=fa3_available, fa4_version=fa4_version
+    )
+    if qualified and resolved == "flash_attention_2":
+        if stable:
+            problem = fa4_problem or f"flash-attn-4 {fa4_version} is not the validated build"
+            wanted = f"flash-attn-4=={VALIDATED_FA4_VERSION}"
+        else:
+            problem, wanted = "flash-attn-3 is not installed", "flash-attn-3"
+        logger.warning(f"attn='auto' qualifies for {wanted} but {problem}; using flash_attention_2")
+    logger.info(f"Resolved attn='auto' to {resolved}")
+    return config.model_copy(update={"attn": resolved})
 
-    with open(fa4_interface.__file__, "r") as f:
-        num_lines = sum(1 for _ in f)
 
-    if num_lines < 1000:
+def _reject_legacy_fa4(config: ModelConfig) -> None:
+    # ModelConfig rejects ``fa4``; this repeats it for configs mutated after validation.
+    if config.attn == "fa4":
         raise ValueError(
-            "flash-attn-cute has probably been overwritten by flash-attn, "
-            "run `scripts/fix-flash-attn-cute.sh` to fix this behaviour."
+            "attn='fa4' (legacy custom-model FA4) is not supported; "
+            "use attn='flash_attention_4' or 'auto' on the HF dense Qwen3.5 path"
         )
 
 
-def _register_fa4_attention_interface() -> None:
-    """Register a dummy `fa4` attention with transformers so AutoConfig accepts it.
-
-    The `flash_attention_*` naming pattern triggers transformers to attempt
-    installing a kernel from the hub, so we use the short name `fa4` internally.
-    This dummy is never called because fa4 is only supported with our custom
-    model implementation.
-    """
-    from transformers import AttentionInterface
-
-    def _noop(*args, **kwargs) -> None:
-        pass
-
-    AttentionInterface.register("fa4", _noop)
-
-
-def setup_model(
+def _prepare_model(
     config: ModelConfig,
     parallel_dims: ParallelDims,
-    loading_from_checkpoint_later: bool = False,
     fused_cross_entropy: bool | str = False,
     value_head_output_size: int | None = None,
-) -> nn.Module:
+    checkpoint_validation: bool = False,
+    validation_attention: Literal["sdpa"] | None = None,
+) -> tuple[nn.Module, bool]:
     if value_head_output_size is not None and config.lora is not None:
         raise ValueError("value functions do not support LoRA yet")
-    if config.attn == "flash_attention_3" and not is_flash_attn_3_available():
+    if config.qwen3_5_stable_packing:
+        # Parent configs can mutate nested fields after ModelConfig validation.
+        config.validate_stable_qwen_packing()
+        if value_head_output_size is not None or fused_cross_entropy:
+            raise ValueError("Stable Qwen packing is only validated for policy RL, not value/SFT models")
+    # Before the private validation kernel swap below hides the declared kernel.
+    _reject_legacy_fa4(config)
+    checkpoint_source_attn = config.attn if validation_attention is not None else None
+    if validation_attention is not None:
+        # CPU-only checkpoint validation (`setup_checkpoint_validation_model`). The declared
+        # config was validated above; this private copy only swaps a weightless GPU kernel,
+        # and every other setting, including stable-packing parameter ownership, is kept.
+        config = config.model_copy(update={"attn": validation_attention})
+    elif config.attn == "flash_attention_3" and not is_flash_attn_3_available():
         raise ValueError(
-            "Flash attention 3 is only supported if the flash_attn_3 package is installed. Install with `uv pip install 'flash-attn-3 @ git+https://github.com/Dao-AILab/flash-attention.git@main#subdirectory=hopper' --no-build-isolation`"
+            "attn='flash_attention_3' requires the flash_attn_3 package. Install the locked extra with "
+            "`uv sync --locked --extra flash-attn-3` (scripts/install.sh installs it)."
         )
-
-    if config.attn == "fa4":
-        _validate_flash_attn_4_installed()
-        _register_fa4_attention_interface()
 
     logger = get_logger()
 
     # 1. We load to meta device by default
-    model = get_model(config, device=torch.device("meta"), dtype=DTYPE_MAP[config.optimization_dtype])
+    model = get_model(
+        config,
+        device=torch.device("meta"),
+        dtype=DTYPE_MAP[config.optimization_dtype],
+        checkpoint_source_attn=checkpoint_source_attn,
+    )
     if value_head_output_size is not None:
         model = ValueFunctionModel(model, value_head_output_size)
-    configure_moe_ep_backend(model, config)
+    if not checkpoint_validation:
+        configure_moe_ep_backend(model, config)
 
     possible_to_load_to_meta = can_reinit_empty_buffers(model)
 
@@ -1222,18 +1494,49 @@ def setup_model(
 
     # 1a. We load to CPU if we cannot reinit empty buffers
     if not possible_to_load_to_meta:
-        logger.warning("Cannot load model to meta device only, loading to CPU instead.")
-        model = get_model(config, device=torch.device("cpu"), dtype=DTYPE_MAP[config.optimization_dtype])
-        if value_head_output_size is not None:
-            model = ValueFunctionModel(model, value_head_output_size)
-        configure_moe_ep_backend(model, config)
+        if not checkpoint_validation:
+            logger.warning("Cannot load model to meta device only, loading to CPU instead.")
+            model = get_model(config, device=torch.device("cpu"), dtype=DTYPE_MAP[config.optimization_dtype])
+            if value_head_output_size is not None:
+                model = ValueFunctionModel(model, value_head_output_size)
+            configure_moe_ep_backend(model, config)
+        else:
+            _cpu_verifier_rotaries(model)  # Reject unknown nonpersistent buffers before applying transforms.
 
     lm_head_chunk_size: int | None = None
     if isinstance(config.fused_lm_head_token_chunk_size, int):
         lm_head_chunk_size = config.fused_lm_head_token_chunk_size
 
     if value_head_output_size is None:
-        inject_prime_lm_head(model, chunk_size=lm_head_chunk_size, fused_cross_entropy=fused_cross_entropy)
+        inject_prime_lm_head(
+            model,
+            chunk_size=lm_head_chunk_size,
+            fused_cross_entropy=fused_cross_entropy,
+            stats_backend=config.lm_head_stats_backend or "torch",
+            fp32_logits=config.lm_head_fp32_logits,
+            fp32_grad_accumulation=config.lm_head_fp32_grad_accumulation,
+        )
+
+    if config.qwen3_5_stable_packing:
+        from prime_rl.trainer.token_tiled_linear import STABLE_QWEN3_5_TOKEN_TILE_ROWS, apply_token_tiled_linears
+
+        language_model = get_language_model(model)
+        if getattr(language_model.config, "model_type", None) != "qwen3_5_text":
+            raise ValueError("Stable Qwen packing requires the dense Qwen3.5 text backbone")
+        if parallel_dims.ep_enabled:
+            raise ValueError("Stable Qwen packing does not support EP")
+        # This opt-in path is text-only. HF's conditional-generation wrapper
+        # still contains a vision tower, which receives no text gradients.
+        # Exclude it from Adam so strict checkpoint restore does not demand
+        # optimizer state that was never produced. Retain all model tensors.
+        if get_vision_encoder(model) is not None:
+            freeze_vision_encoder(model)
+        apply_token_tiled_linears(language_model)
+        language_model._prime_stable_packing = True
+        logger.info(
+            f"Enabled stable Qwen3.5 packing: {STABLE_QWEN3_5_TOKEN_TILE_ROWS}-row projections and singleton/packed "
+            f"{language_model.config._attn_implementation} varlen"
+        )
 
     if config.fp8:
         replace_linear_with_fp8_blockwise_linear(model)
@@ -1268,6 +1571,21 @@ def setup_model(
         apply_ac(model, config.ac)
     if config.compile is not None:
         apply_compile(model, config.compile)
+
+    return model, possible_to_load_to_meta
+
+
+def setup_model(
+    config: ModelConfig,
+    parallel_dims: ParallelDims,
+    loading_from_checkpoint_later: bool = False,
+    fused_cross_entropy: bool | str = False,
+    value_head_output_size: int | None = None,
+) -> nn.Module:
+    model, possible_to_load_to_meta = _prepare_model(
+        config, parallel_dims, fused_cross_entropy=fused_cross_entropy, value_head_output_size=value_head_output_size
+    )
+    logger = get_logger()
 
     setup_fsdp(model, config, parallel_dims)
 
@@ -1304,29 +1622,218 @@ def setup_model(
     return model
 
 
+def _cpu_verifier_rotaries(model: nn.Module) -> dict[str, nn.Module]:
+    """The two weightless HF constructors reproduced by the bounded CPU verifier."""
+    unsupported = "CPU checkpoint validation cannot bound this model's non-meta buffer constructor"
+    if getattr(model.config, "model_type", None) != "qwen3_5":
+        raise ValueError(unsupported)
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        Qwen3_5ForConditionalGeneration,
+        Qwen3_5TextRotaryEmbedding,
+        Qwen3_5VisionRotaryEmbedding,
+    )
+
+    if type(model) is not Qwen3_5ForConditionalGeneration:
+        raise ValueError(unsupported)
+    expected = (
+        ("model.language_model.rotary_emb", Qwen3_5TextRotaryEmbedding, "default"),
+        ("model.visual.rotary_pos_emb", Qwen3_5VisionRotaryEmbedding, "axial"),
+    )
+    names = {"inv_freq", "original_inv_freq"}
+    if {key for key, _ in model.named_buffers(remove_duplicate=False)} != {
+        f"{path}.{name}" for path, _, _ in expected for name in names
+    }:
+        raise ValueError(unsupported)
+    rotaries = {}
+    for path, cls, rope_type in expected:
+        rotary = model.get_submodule(path)
+        if type(rotary) is not cls or rotary.rope_type != rope_type or rotary._non_persistent_buffers_set != names:
+            raise ValueError(unsupported)
+        rotaries[path] = rotary
+    return rotaries
+
+
+def setup_checkpoint_validation_model(
+    config: ModelConfig,
+    *,
+    max_bytes: int,
+    fused_cross_entropy: bool | str = False,
+    value_head_output_size: int | None = None,
+    validation_attention: Literal["sdpa"] | None = None,
+) -> nn.Module:
+    """Build the normal pre-sharding parameter topology for CPU-only restore validation.
+
+    No mesh, training loop, optimizer update or device transfer to a GPU occurs.
+    Unsupported pre-sharding transforms must fail rather than replace model settings.
+    Optimizer placement is validated separately by the checkpoint consumer.
+    ``validation_attention='sdpa'`` constructs the model with that CPU kernel after the
+    declared configuration (including stable packing) is validated; kernels own no state.
+    """
+    if validation_attention not in (None, "sdpa"):
+        raise ValueError("CPU checkpoint validation can only substitute the sdpa kernel")
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("CPU checkpoint validation requires an explicit positive memory bound")
+    if type(config.ep) is not int or config.ep < 1:
+        raise ValueError("CPU checkpoint validation requires the resolved expert-parallel degree")
+    dims = ParallelDims(dp_replicate=1, dp_shard=1, cp=1, pp=1, ep=1, world_size=1)
+    # Head injection and other transforms also construct tensors before the byte check.
+    with torch.device("meta"):
+        model, runtime_meta_supported = _prepare_model(
+            config,
+            dims,
+            fused_cross_entropy=fused_cross_entropy,
+            value_head_output_size=value_head_output_size,
+            checkpoint_validation=True,
+            validation_attention=validation_attention,
+        )
+    # EP shards dimension zero of existing expert parameters. DCP addresses their global
+    # names and shapes, so its single-rank reader uses every expert on the CPU.
+    if config.ep > 1:
+        _expert_layers_for_degree(model, config.ep)
+    rotaries = {} if runtime_meta_supported else _cpu_verifier_rotaries(model)
+    # to_empty can materialize both sides of a tied parameter before tie_weights reconnects them.
+    size = sum(p.numel() * p.element_size() for _, p in model.named_parameters(remove_duplicate=False))
+    size += sum(b.numel() * b.element_size() for _, b in model.named_buffers(remove_duplicate=False))
+    if size > max_bytes:
+        raise ValueError(f"CPU checkpoint model needs {size} bytes, above the supplied bound {max_bytes}")
+    # Construct these tiny modules before the model occupies CPU RAM. Detach the meta
+    # originals so to_empty never allocates or overwrites their nonpersistent buffers.
+    fresh_rotaries = {}
+    with torch.device("cpu"):
+        for path, rotary in rotaries.items():
+            fresh_rotaries[path] = type(rotary)(rotary.config)
+            model.set_submodule(path, nn.Identity())
+    _materialize_validation_model(model, device="cpu")
+    for path, rotary in fresh_rotaries.items():
+        model.set_submodule(path, rotary)
+    if isinstance(model, (PreTrainedModelPrimeRL, ValueFunctionModel)):
+        model.init_buffers_post_meta()
+        if isinstance(model, ValueFunctionModel):
+            model.init_value_head()
+    else:
+        fix_model_post_empty(model)
+        if model.config.tie_word_embeddings:
+            model.tie_weights()
+    _reset_runtime_moe_buffers(model)
+    return model
+
+
 def setup_value_model(
     config: ModelConfig,
     parallel_dims: ParallelDims,
     *,
     output_size: int,
     loading_from_checkpoint_later: bool = False,
-) -> nn.Module:
-    return setup_model(
+) -> ValueFunctionModel:
+    model = setup_model(
         config,
         parallel_dims,
         loading_from_checkpoint_later=loading_from_checkpoint_later,
         value_head_output_size=output_size,
     )
+    return cast(ValueFunctionModel, model)
 
 
 def predict_value(
     model: nn.Module,
     input_ids: Int[Tensor, "batch seq"],
     position_ids: Int[Tensor, "batch seq"],
+    packing_metadata: PackedSequenceMetadata | None = None,
 ) -> Float[Tensor, "batch seq output"]:
     if not isinstance(model, ValueFunctionModel):
         raise TypeError(f"expected ValueFunctionModel, got {type(model).__name__}")
-    return model(input_ids=input_ids, position_ids=position_ids)
+    return model(input_ids=input_ids, position_ids=position_ids, packing_metadata=packing_metadata)
+
+
+def policy_prefix_geometry(
+    model: nn.Module,
+    config: TrainerConfig,
+    parallel_dims: ParallelDims,
+    *,
+    auto_binary: bool = False,
+    judge: bool = False,
+) -> PrefixModelGeometry | None:
+    """Enable only the implemented single-policy objective, model and kernel combination."""
+    if (
+        (not judge and not auto_binary and config.data.binary_prefix in (None, "off", "auto"))
+        or (judge and parallel_dims.pp != 1)
+        or config.data.fake is not None
+        or config.max_concurrent_runs != 1
+        or (
+            config.loss.type != "default"
+            and not (judge and config.loss.type == "reinforce" and config.loss.score_centering is None)
+        )
+        or config.enable_token_export
+        or config.enable_router_replay
+        or config.model.compile is not None
+        or config.model.lora is not None
+        or config.model.fp8
+        or config.model.vlm is not None
+        or parallel_dims.cp_enabled
+        or parallel_dims.ep_enabled
+        or (not model.training and not ((auto_binary or judge) and torch.is_grad_enabled()))
+        or not model_supports_sequence_packing(model)
+        or getattr(model.config, "model_type", None) not in {"qwen3_5", "qwen3_5_text"}
+    ):
+        return None
+    language_model = get_language_model(model)
+    text = language_model.config
+    rope = getattr(text, "rope_parameters", None)
+    if (
+        not getattr(language_model, "_prime_stable_packing", False)
+        or text.model_type != "qwen3_5_text"
+        or text._attn_implementation != "flash_attention_4"
+        or text.attention_dropout
+        or text.output_attentions
+        or text.output_hidden_states
+        or not isinstance(rope, dict)
+        or rope.get("rope_type") != "default"
+        or set(text.layer_types) - {"linear_attention", "full_attention"}
+    ):
+        return None
+    # Module.compile() may target a checkpoint-wrapped layer or its inner decoder. torch.compile()
+    # may also return an OptimizedModule wrapper. Ragged prefix kernels are qualified separately.
+    if any(m._compiled_call_impl is not None or isinstance(m, torch._dynamo.OptimizedModule) for m in model.modules()):
+        return None
+    return PrefixModelGeometry.from_text_config(text)
+
+
+def policy_binary_budget(model, config, geometry, *, auto_binary: bool = False):
+    from prime_rl.configs.trainer import BinaryPrefixConfig, resolve_pack_max_tokens
+    from prime_rl.trainer.binary_batch import BinaryPrefixBudget
+
+    options = (
+        BinaryPrefixConfig(max_logical_tokens=172032, max_head_workspace_mib=3072)
+        if auto_binary
+        else config.data.binary_prefix
+    )
+    head = getattr(model, "lm_head", None)
+    if (
+        not isinstance(options, BinaryPrefixConfig)
+        or geometry is None
+        or not geometry.fits_state_slots(3)
+        or not isinstance(head, FusedOutputLinear)
+    ):
+        return None
+    text = get_language_model(model).config
+    if text.head_dim % 8:
+        return None
+    return BinaryPrefixBudget(
+        resolve_pack_max_tokens(config.model.seq_len, 1, config.data.pack_max_tokens),
+        options.max_logical_tokens,
+        head.in_features,
+        geometry.conv_width,
+        options.max_head_workspace_mib * 1024**2,
+        fork_alignment=geometry.fork_alignment,
+        require_fewer_mixed_calls=auto_binary,
+    )
+
+
+def model_supports_packed_sequence_metadata(model: nn.Module) -> bool:
+    return (
+        bool(getattr(model, "supports_packed_sequence_metadata", False))
+        and getattr(model.config, "_attn_implementation", None) in VARLEN_ATTENTION
+    )
 
 
 def value_model_supports_packing(model: nn.Module) -> bool:
@@ -1350,6 +1857,10 @@ def forward(
     # not a renderer/processor output.
     mm_kwargs: dict[str, Tensor] | None = None,
     mm_token_type_ids: Int[Tensor, "batch seq"] | None = None,
+    packing_metadata: PackedSequenceMetadata | None = None,
+    packed_cp: PackedContextParallel | None = None,
+    prefix_layout: PackedPrefix | None = None,
+    candidate_ids: Tensor | None = None,
 ) -> PrimeLmOutput:
     # Build kwargs for model forward
     kwargs = {
@@ -1377,6 +1888,17 @@ def forward(
     if routed_experts is not None:
         kwargs["routed_experts"] = routed_experts
 
+    if packed_cp is not None:
+        kwargs["packed_cp"] = packed_cp
+    if packing_metadata is not None:
+        if not model_supports_packed_sequence_metadata(model):
+            raise ValueError("This policy backbone does not support explicit packing metadata")
+        kwargs["packing_metadata"] = packing_metadata
+
+    if prefix_layout is not None:
+        kwargs["prefix_layout"] = prefix_layout
+    if candidate_ids is not None:
+        kwargs["candidate_ids"] = candidate_ids
     out = model(**kwargs)
 
     # PrimeLmOutput is a TypedDict (dict at runtime), HF outputs are dataclass-like objects

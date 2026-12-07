@@ -1,0 +1,26 @@
+:root {
+  --md-primary-fg-color: #173336;
+  --md-accent-fg-color: #0b7478;
+  --md-typeset-a-color: #126d72;
+  --md-text-font: system-ui, sans-serif;
+}
+
+.md-typeset h1,
+.md-typeset h2 {
+  color: #182c30;
+  font-weight: 630;
+  letter-spacing: -0.025em;
+}
+
+.md-typeset p > img {
+  height: auto;
+  max-width: 100%;
+}
+
+.md-typeset a > img {
+  cursor: zoom-in;
+}
+
+.md-typeset .arithmatex {
+  overflow-x: auto;
+}

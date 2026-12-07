@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol
 
 from prime_rl.configs.orchestrator import FilterConfig
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 @dataclass
 class FilterResult:
     detected: bool
+    keep_non_rl: bool = False
 
 
 class RolloutFilter(Protocol):
@@ -106,7 +108,13 @@ class ZeroAdvantageFilter:
 
     def check(self, rollout: Rollout) -> FilterResult:
         if rollout.advantages is not None and all(a == 0.0 for a in rollout.advantages):
-            return FilterResult(detected=True)
+            has_other_targets = bool(getattr(rollout, "observation_samples", ())) or any(
+                any(weights)
+                for sample in rollout.samples
+                for weights in (sample.ce_weights, sample.ref_kl_weights)
+                if weights is not None
+            )
+            return FilterResult(detected=True, keep_non_rl=has_other_targets)
         return FilterResult(detected=False)
 
 
@@ -150,10 +158,15 @@ def apply_filters(filters: list[RolloutFilter], rollouts: list[Rollout]) -> None
     """Flag ``Rollout``\\ s in place with per-filter detection + drop decision.
 
     Each rollout's ``filter_results`` dict records per-filter detection bools;
-    ``is_filtered`` is True iff an enforcing filter detected it. First matching
-    filter wins per rollout (no double-counting). Reward and trajectory tokens
-    are left untouched so the rollout can still contribute to baseline
-    calculations and metric aggregation.
+    only the first filter (in configured order) that detects the rollout is
+    marked True, so detections are never double-counted. ``is_filtered`` is
+    True iff any enforcing filter drops the whole rollout, including an enforcer that
+    matches after an earlier monitoring-only match. Once a rollout has been
+    detected, later monitoring filters are skipped (they could not change
+    attribution or the drop decision), and checking stops at the first
+    enforcing match. Reward and trajectory tokens are left untouched so the
+    rollout can still contribute to baseline calculations and metric
+    aggregation.
     """
     for rollout in rollouts:
         rollout.filter_results = {f.name: False for f in filters}
@@ -163,10 +176,62 @@ def apply_filters(filters: list[RolloutFilter], rollouts: list[Rollout]) -> None
         return
 
     for rollout in rollouts:
-        for filt in filters:
-            result = filt.check(rollout)
-            if result.detected:
-                rollout.filter_results[filt.name] = True
-                if filt.enforce:
-                    rollout.is_filtered = True
-                break
+        if getattr(rollout, "info", {}).get("prime_rl_duel_rl", {}).get("version") == 3:
+            _filter_shared_streams(filters, rollout)
+        else:
+            _apply_rollout_filters(filters, rollout)
+
+
+def shared_filter_views(rollout):
+    """Project filter inputs onto actor and judge rows without touching physical source evidence."""
+    from prime_rl.orchestrator.trajectories import iter_trainable_branches
+
+    streams = {}
+    for (branch, _), sample in zip(iter_trainable_branches(rollout), rollout.samples, strict=True):
+        stream = "judge" if sample.judge_loss_weight is not None else "actor"
+        if stream not in streams:
+            streams[stream] = SimpleNamespace(
+                branches=[], samples=[], advantages=[], filter_results={}, is_filtered=False, observation_samples=()
+            )
+        view = streams[stream]
+        view.samples.append(sample)
+        view.branches.append(branch)
+        view.advantages.extend(sample.advantages)
+    return streams
+
+
+def _filter_shared_streams(filters, rollout):
+    views = shared_filter_views(rollout)
+    for stream, view in views.items():
+        if stream in rollout.duel_stream_drops:
+            continue
+        view.filter_results = {f.name: False for f in filters}
+        reason = _apply_rollout_filters(filters, view)
+        if reason is not None:
+            rollout.duel_stream_drops[stream] = reason
+        for name, hit in view.filter_results.items():
+            rollout.filter_results[name] |= hit
+    rollout.is_filtered = all(stream in rollout.duel_stream_drops for stream in views)
+
+
+def _apply_rollout_filters(filters, rollout):
+    detected = False
+    for filt in filters:
+        if detected and not filt.enforce:
+            continue
+        result = filt.check(rollout)
+        if not result.detected:
+            continue
+        if not detected:
+            rollout.filter_results[filt.name] = True
+            detected = True
+        if filt.enforce:
+            if result.keep_non_rl:
+                # An ECHO observation can train even when its action advantages
+                # vanish. Exclude these actions from both the RL loss and its divisor.
+                for sample in rollout.samples:
+                    sample.rl_weights = [0.0] * len(sample.token_ids)
+                continue
+            rollout.is_filtered = True
+            return filt.name
+    return None

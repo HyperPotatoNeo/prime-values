@@ -1,0 +1,21 @@
+# Apply after duel.toml. This value model supplies the actor's per-token baseline.
+# Its trainer also serves value evaluation.
+
+[value_function]
+warmup_updates = 1
+batch_size = 8
+
+[value_function.replay]
+max_updates_per_rollout = 1
+
+[value_function.ckpt]
+interval = 1
+keep_last = 2
+
+[value_function.evaluator]
+placement = "trainer"
+max_batch_tokens = 32768
+
+[deployment]
+num_value_train_nodes = 1
+num_value_eval_nodes = 0

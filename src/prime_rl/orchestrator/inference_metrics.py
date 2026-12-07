@@ -16,6 +16,8 @@ WINDOW_SIZE = 20
 PD_ROLES = {"prefill", "decode"}
 
 COUNTER_KEYS = {
+    "sglang:generation_tokens_total": "generation_tokens_total",
+    "sglang:prompt_tokens_total": "prompt_tokens_total",
     "vllm:prompt_tokens": "prompt_tokens_total",
     "vllm:prompt_tokens_total": "prompt_tokens_total",
     "vllm:generation_tokens": "generation_tokens_total",
@@ -32,6 +34,9 @@ COUNTER_KEYS = {
 }
 
 GAUGE_KEYS = {
+    "sglang:num_running_reqs": "running_requests",
+    "sglang:num_queue_reqs": "waiting_requests",
+    "sglang:token_usage": "kv_cache_usage_perc",
     "vllm:num_requests_running": "running_requests",
     "vllm:num_requests_waiting": "waiting_requests",
     "vllm:kv_cache_usage_perc": "kv_cache_usage_perc",
@@ -101,6 +106,9 @@ class EngineRollup:
 @dataclass
 class NodeRollup:
     engines: dict[str, EngineRollup] = field(default_factory=dict)
+    # Measured-only parsing records the (engine, attribute) pairs the scrape carried. None is the
+    # ordinary form, where an absent sample reads as zero.
+    measured: set[tuple[str, str]] | None = None
 
     @property
     def engine_count(self) -> int:
@@ -108,6 +116,26 @@ class NodeRollup:
 
     def summed(self, attribute: str) -> float:
         return sum(getattr(engine, attribute) for engine in self.engines.values())
+
+    def measures(self, attribute: str) -> bool:
+        """Every engine of this scrape carried `attribute` (always true for ordinary parsing)."""
+        return self.measured is None or all((engine, attribute) in self.measured for engine in self.engines)
+
+    def delta(self, earlier: NodeRollup, attribute: str) -> float | None:
+        """Growth of a cumulative total since `earlier`, or None for a reset or, under measured-only
+        parsing, unless both scrapes measured it on the same engines."""
+        if self.measured is not None:
+            if self.engines.keys() != earlier.engines.keys() or not (
+                self.measures(attribute) and earlier.measures(attribute)
+            ):
+                return None
+            changes = [
+                getattr(engine, attribute) - getattr(earlier.engines[key], attribute)
+                for key, engine in self.engines.items()
+            ]
+            return sum(changes) if all(change >= 0 for change in changes) else None
+        delta = self.summed(attribute) - earlier.summed(attribute)
+        return None if delta < 0 else delta
 
     def values(self, attribute: str) -> list[float]:
         return [value for engine in self.engines.values() if (value := getattr(engine, attribute)) is not None]
@@ -133,13 +161,26 @@ class EndpointSample:
     rollup: NodeRollup
 
 
-def parse_prometheus_text(text: str) -> NodeRollup:
-    """Parse vLLM Prometheus metrics into per-engine counters, gauges, and histogram totals."""
+RECOGNIZED_KEYS = {**GAUGE_KEYS, **COUNTER_KEYS, **HISTOGRAM_SUM_KEYS, **HISTOGRAM_COUNT_KEYS}
+
+
+def parse_prometheus_text(text: str, *, measured_only: bool = False) -> NodeRollup:
+    """Parse vLLM Prometheus metrics into per-engine counters, gauges, and histogram totals.
+
+    ``measured_only`` creates engines only from recognized vLLM samples, so a scrape
+    with no vLLM measurement (empty, or process metrics only) yields no engines
+    rather than an engine of default zeros. Ordinary polling keeps the upstream form.
+    """
     engines: dict[str, EngineRollup] = {}
+    measured = set() if measured_only else None
     for family in text_string_to_metric_families(text):
         for sample in family.samples:
+            if measured_only and sample.name not in RECOGNIZED_KEYS:
+                continue
             engine_id = sample.labels.get("engine", "aggregate")
             engine = engines.setdefault(engine_id, EngineRollup())
+            if measured is not None:
+                measured.add((engine_id, RECOGNIZED_KEYS[sample.name]))
             if sample.name in GAUGE_KEYS:
                 setattr(engine, GAUGE_KEYS[sample.name], float(sample.value))
             elif sample.name in COUNTER_KEYS:
@@ -149,7 +190,7 @@ def parse_prometheus_text(text: str) -> NodeRollup:
                 setattr(engine, HISTOGRAM_SUM_KEYS[sample.name], float(sample.value))
             elif sample.name in HISTOGRAM_COUNT_KEYS:
                 setattr(engine, HISTOGRAM_COUNT_KEYS[sample.name], float(sample.value))
-    return NodeRollup(engines=engines)
+    return NodeRollup(engines=engines, measured=measured)
 
 
 def build_metrics_endpoints(
@@ -180,21 +221,27 @@ def max_vio(values: list[float]) -> float:
     return (max(values) - balanced_load) / balanced_load
 
 
-def counter_rate(samples: list[EndpointSample], previous: dict[str, TimedRollup], attribute: str) -> float | None:
-    """Sum per-endpoint counter rates for a scope."""
-    rates: list[float] = []
+def endpoint_rates(samples: list[EndpointSample], previous: dict[str, TimedRollup], *attributes: str) -> list[float]:
+    """Return one rate per endpoint with a valid interval for every requested counter."""
+    rates = []
     for sample in samples:
-        previous_sample = previous.get(sample.endpoint.key)
-        if previous_sample is None:
+        earlier = previous.get(sample.endpoint.key)
+        if earlier is None or sample.timestamp <= earlier.timestamp:
             continue
-        dt = sample.timestamp - previous_sample.timestamp
-        delta = sample.rollup.summed(attribute) - previous_sample.rollup.summed(attribute)
-        if dt <= 0 or delta < 0:
-            continue
-        rates.append(delta / dt)
-    if not rates:
-        return None
-    return sum(rates)
+        total = 0.0
+        for attribute in attributes:
+            delta = sample.rollup.delta(earlier.rollup, attribute)
+            if delta is None:
+                break
+            total += delta
+        else:
+            rates.append(total / (sample.timestamp - earlier.timestamp))
+    return rates
+
+
+def counter_rate(samples: list[EndpointSample], previous: dict[str, TimedRollup], attribute: str) -> float | None:
+    rates = endpoint_rates(samples, previous, attribute)
+    return sum(rates) if rates else None
 
 
 def counter_ratio(
@@ -203,50 +250,22 @@ def counter_ratio(
     numerator_attribute: str,
     denominator_attribute: str,
 ) -> float | None:
-    """Compute a scope-level ratio from counter deltas."""
+    """Compute a scope-level ratio from cumulative counters, including histogram sums and counts."""
     numerator_delta = 0.0
     denominator_delta = 0.0
     for sample in samples:
         previous_sample = previous.get(sample.endpoint.key)
         if previous_sample is None:
             continue
-        endpoint_numerator_delta = sample.rollup.summed(numerator_attribute) - previous_sample.rollup.summed(
-            numerator_attribute
-        )
-        endpoint_denominator_delta = sample.rollup.summed(denominator_attribute) - previous_sample.rollup.summed(
-            denominator_attribute
-        )
-        if endpoint_numerator_delta < 0 or endpoint_denominator_delta < 0:
+        endpoint_numerator_delta = sample.rollup.delta(previous_sample.rollup, numerator_attribute)
+        endpoint_denominator_delta = sample.rollup.delta(previous_sample.rollup, denominator_attribute)
+        if endpoint_numerator_delta is None or endpoint_denominator_delta is None:
             continue
         numerator_delta += endpoint_numerator_delta
         denominator_delta += endpoint_denominator_delta
     if denominator_delta <= 0:
         return None
     return numerator_delta / denominator_delta
-
-
-def histogram_average(
-    samples: list[EndpointSample],
-    previous: dict[str, TimedRollup],
-    sum_attribute: str,
-    count_attribute: str,
-) -> float | None:
-    """Compute a scope-level histogram average from sum/count deltas."""
-    sum_delta = 0.0
-    count_delta = 0.0
-    for sample in samples:
-        previous_sample = previous.get(sample.endpoint.key)
-        if previous_sample is None:
-            continue
-        endpoint_sum_delta = sample.rollup.summed(sum_attribute) - previous_sample.rollup.summed(sum_attribute)
-        endpoint_count_delta = sample.rollup.summed(count_attribute) - previous_sample.rollup.summed(count_attribute)
-        if endpoint_sum_delta < 0 or endpoint_count_delta < 0:
-            continue
-        sum_delta += endpoint_sum_delta
-        count_delta += endpoint_count_delta
-    if count_delta <= 0:
-        return None
-    return sum_delta / count_delta
 
 
 def mean(values: list[float]) -> float | None:
@@ -260,31 +279,39 @@ def build_scope_metrics(
     scope: str,
     samples: list[EndpointSample],
     previous: dict[str, TimedRollup],
+    *,
+    measured_token_rates: list[float] | None = None,
 ) -> dict[str, float]:
     """Build W&B metric values for one inference scope."""
-    running_values = [value for sample in samples for value in sample.rollup.values("running_requests")]
-    waiting_values = [value for sample in samples for value in sample.rollup.values("waiting_requests")]
-    kv_values = [value for sample in samples for value in sample.rollup.values("kv_cache_usage_perc")]
-    cpu_kv_values = [value for sample in samples for value in sample.rollup.values("cpu_cache_usage_perc")]
-    prefix_gauge_values = [value for sample in samples for value in sample.rollup.values("gpu_prefix_cache_hit_rate")]
-    cpu_prefix_values = [value for sample in samples for value in sample.rollup.values("cpu_prefix_cache_hit_rate")]
+
+    def observed(attribute: str) -> list[float] | None:
+        """Per-engine values; None (series omitted) unless every engine of every sample measured them."""
+        if not all(sample.rollup.measures(attribute) for sample in samples):
+            return None
+        return [value for sample in samples for value in sample.rollup.values(attribute)]
+
+    running_values = observed("running_requests")
+    waiting_values = observed("waiting_requests")
+    kv_values = observed("kv_cache_usage_perc")
+    cpu_kv_values = observed("cpu_cache_usage_perc")
+    prefix_gauge_values = observed("gpu_prefix_cache_hit_rate") or []
+    cpu_prefix_values = observed("cpu_prefix_cache_hit_rate") or []
 
     prefix = f"inference/{scope}"
-    metrics: dict[str, float] = {
-        f"{prefix}/running_requests": sum(running_values),
-        f"{prefix}/waiting_requests": sum(waiting_values),
-        f"{prefix}/running_imbalance": max_vio(running_values),
-        f"{prefix}/waiting_imbalance": max_vio(waiting_values),
-        f"{prefix}/nixl_failed_transfers_total": sum(
-            sample.rollup.summed("nixl_failed_transfers_total") for sample in samples
-        ),
-        f"{prefix}/nixl_failed_notifications_total": sum(
-            sample.rollup.summed("nixl_failed_notifications_total") for sample in samples
-        ),
-        f"{prefix}/nixl_kv_expired_requests_total": sum(
-            sample.rollup.summed("nixl_kv_expired_requests_total") for sample in samples
-        ),
-    }
+    metrics: dict[str, float] = {}
+    for name, values in (("running", running_values), ("waiting", waiting_values)):
+        if values is not None:
+            metrics[f"{prefix}/{name}_requests"] = sum(values)
+    for name, values in (("running", running_values), ("waiting", waiting_values)):
+        if values is not None:
+            metrics[f"{prefix}/{name}_imbalance"] = max_vio(values)
+    for attribute in (
+        "nixl_failed_transfers_total",
+        "nixl_failed_notifications_total",
+        "nixl_kv_expired_requests_total",
+    ):
+        if observed(attribute) is not None:
+            metrics[f"{prefix}/{attribute}"] = sum(sample.rollup.summed(attribute) for sample in samples)
 
     if kv_values:
         metrics[f"{prefix}/kv_cache_usage_mean"] = sum(kv_values) / len(kv_values)
@@ -302,18 +329,19 @@ def build_scope_metrics(
     if cpu_prefix_cache_hit_rate is not None:
         metrics[f"{prefix}/cpu_prefix_cache_hit_rate"] = cpu_prefix_cache_hit_rate
 
-    prompt_token_rate = counter_rate(samples, previous, "prompt_tokens_total")
-    generation_token_rate = counter_rate(samples, previous, "generation_tokens_total")
-    if scope == "prefill":
-        if prompt_token_rate is not None:
-            metrics[f"{prefix}/throughput"] = prompt_token_rate
-    elif scope == "decode":
-        if generation_token_rate is not None:
-            metrics[f"{prefix}/throughput"] = generation_token_rate
+    if measured_token_rates is None:
+        attributes = [
+            name
+            for role, name in (("prefill", "prompt_tokens_total"), ("decode", "generation_tokens_total"))
+            if scope in ("agg", role)
+        ]
+        token_rates = [
+            rate for attribute in attributes if (rate := counter_rate(samples, previous, attribute)) is not None
+        ]
     else:
-        token_rates = [rate for rate in (prompt_token_rate, generation_token_rate) if rate is not None]
-        if token_rates:
-            metrics[f"{prefix}/throughput"] = sum(token_rates)
+        token_rates = measured_token_rates
+    if token_rates:
+        metrics[f"{prefix}/throughput"] = sum(token_rates)
 
     counter_metrics = {
         "completed_requests": "request_success_total",
@@ -352,17 +380,17 @@ def build_scope_metrics(
         ),
     }
     for metric_name, (sum_attribute, count_attribute) in histogram_metrics.items():
-        value = histogram_average(samples, previous, sum_attribute, count_attribute)
+        value = counter_ratio(samples, previous, sum_attribute, count_attribute)
         if value is not None:
             metrics[f"{prefix}/{metric_name}"] = value
 
-    prefill_time = histogram_average(
+    prefill_time = counter_ratio(
         samples,
         previous,
         "request_prefill_time_seconds_sum",
         "request_prefill_time_seconds_count",
     )
-    decode_time = histogram_average(
+    decode_time = counter_ratio(
         samples,
         previous,
         "request_decode_time_seconds_sum",
@@ -390,7 +418,21 @@ class InferenceMetricsCollector:
     disaggregated P/D deployment.
     """
 
-    def __init__(self, admin_clients: list[AsyncClient], roles: list[str | None] | None = None):
+    def __init__(
+        self,
+        admin_clients: list[AsyncClient],
+        roles: list[str | None] | None = None,
+        *,
+        membership=None,
+        sink=None,
+    ):
+        # Allocation-owned execution only. `membership` is the committed policy pool (members,
+        # endpoints, revision), re-read at every poll instead of the admin-client snapshot;
+        # `sink(metrics, observed_at)` replaces the direct W&B call. Both default to off.
+        self.membership = membership
+        self.sink = sink
+        self.membership_revision: int | None = None
+        self.probationary = 0
         self.endpoints = build_metrics_endpoints(admin_clients, roles=roles)
         self.metric_history: dict[str, deque[float]] = {}
         self.previous: dict[str, TimedRollup] = {}
@@ -398,59 +440,114 @@ class InferenceMetricsCollector:
         self.has_pd_roles = {endpoint.role for endpoint in self.endpoints if endpoint.role is not None} == PD_ROLES
 
     async def start(self):
-        wandb.define_metric("inference/*", step_metric="_timestamp")
+        if self.sink is None:
+            wandb.define_metric("inference/*", step_metric="_timestamp")
 
         async def poll_loop():
             while True:
                 try:
                     await self.collect_and_log()
                 except Exception as e:
+                    if self.sink is not None:
+                        raise
                     get_logger().debug(f"Inference metrics poll failed: {e!r}")
                 await asyncio.sleep(POLL_INTERVAL)
 
         self.task = asyncio.create_task(poll_loop())
 
+    def adopt_membership(self) -> None:
+        """Poll exactly the committed serving membership, keyed by unit, pod and process incarnation.
+
+        Any change of revision or endpoint identity starts fresh counter baselines and a new
+        smoothing segment, so no delta or average spans two incarnations or two memberships.
+        """
+        pool = self.membership
+        endpoints, self.probationary = [], 0
+        for uid, member in pool.members.items():
+            if member["state"] not in ("routable", "retiring"):
+                self.probationary += 1  # prepared capacity is reported, never counted as active service
+                continue
+            for index, client in enumerate(pool.endpoints[uid].admin_clients):
+                key = f"{uid}/{member['pod_uid']}/{member['incarnation']}/{index}"
+                endpoints.append(MetricsEndpoint(client=client, role=None, key=key))
+        changed = {endpoint.key for endpoint in endpoints} != {endpoint.key for endpoint in self.endpoints}
+        if changed or pool.revision != self.membership_revision:
+            self.previous.clear()
+            self.metric_history.clear()
+        self.membership_revision = pool.revision
+        self.endpoints = endpoints
+
+    def emit_sample(self, metrics: dict[str, float], responding: int, rate_covered: int | None = None) -> None:
+        """Report current scrape coverage alongside metrics smoothed only across complete populations."""
+        expected = len(self.endpoints)
+        if responding != expected or (rate_covered is not None and 0 < rate_covered < expected):
+            # A partial population is an observation, never a sample of the
+            # complete aggregate. The next complete poll starts a fresh window.
+            self.metric_history.clear()
+            payload = dict(metrics)
+        else:
+            for key in [key for key in self.metric_history if key not in metrics]:
+                del self.metric_history[key]
+            for key, value in metrics.items():
+                self.metric_history.setdefault(key, deque(maxlen=WINDOW_SIZE)).append(value)
+            payload = {key: sum(self.metric_history[key]) / len(self.metric_history[key]) for key in metrics}
+        payload["inference/agg/endpoints_expected"] = expected
+        payload["inference/agg/endpoints_responding"] = responding
+        if rate_covered is not None:
+            payload["inference/agg/endpoints_rate_covered"] = rate_covered
+            payload["inference/agg/endpoints_probationary"] = self.probationary
+            payload["inference/agg/membership_revision"] = self.membership_revision
+            if expected:
+                payload["inference/agg/interval_coverage"] = rate_covered / expected
+        if self.sink is not None:
+            self.sink(payload, time.time())
+        else:
+            wandb.log({**payload, "_timestamp": time.time()})
+
     async def collect_and_log(self):
         now = time.monotonic()
+        if self.membership is not None:
+            self.adopt_membership()
 
-        async def fetch(endpoint: MetricsEndpoint) -> str | None:
+        measured_only = self.membership is not None
+
+        async def fetch(endpoint: MetricsEndpoint) -> EndpointSample | None:
             try:
                 response = await endpoint.client.get("/metrics", timeout=5.0)
                 response.raise_for_status()
-                return response.text
+                rollup = parse_prometheus_text(response.text, measured_only=measured_only)
             except Exception as e:
-                get_logger().debug(f"Failed to fetch metrics from {endpoint.client.base_url}: {e!r}")
+                get_logger().debug(f"Failed to read metrics from {endpoint.client.base_url}: {e!r}")
                 return None
+            if measured_only and not rollup.engines:
+                # A scrape without engine measurements is a coverage gap for allocation-owned runs.
+                get_logger().debug(f"No engine measurements in metrics from {endpoint.client.base_url}")
+                return None
+            return EndpointSample(endpoint=endpoint, timestamp=now, rollup=rollup)
 
-        results = await asyncio.gather(*[fetch(endpoint) for endpoint in self.endpoints])
-        samples = [
-            EndpointSample(endpoint=endpoint, timestamp=now, rollup=parse_prometheus_text(text))
-            for endpoint, text in zip(self.endpoints, results)
-            if text is not None
-        ]
+        results = await asyncio.gather(*(fetch(endpoint) for endpoint in self.endpoints))
+        samples = [sample for sample in results if sample is not None]
         if not samples:
+            self.emit_sample({}, 0, 0 if measured_only else None)
             return
 
-        metrics = build_scope_metrics("agg", samples, self.previous)
+        measured_rates = None
+        if self.membership is not None:
+            measured_rates = endpoint_rates(samples, self.previous, "prompt_tokens_total", "generation_tokens_total")
+        metrics = build_scope_metrics("agg", samples, self.previous, measured_token_rates=measured_rates)
         if self.has_pd_roles:
             for role in sorted(PD_ROLES):
                 role_samples = [sample for sample in samples if sample.endpoint.role == role]
                 if role_samples:
                     metrics.update(build_scope_metrics(role, role_samples, self.previous))
 
+        self.emit_sample(metrics, len(samples), len(measured_rates) if measured_rates is not None else None)
         for sample in samples:
             self.previous[sample.endpoint.key] = TimedRollup(timestamp=sample.timestamp, rollup=sample.rollup)
 
-        smoothed_metrics = self.smooth_metrics(metrics)
-        if smoothed_metrics:
-            smoothed_metrics["_timestamp"] = time.time()
-            wandb.log(smoothed_metrics)
-
-    def smooth_metrics(self, metrics: dict[str, float]) -> dict[str, float]:
-        """Add current values to the smoothing window and return W&B-ready metrics."""
-        for key, value in metrics.items():
-            self.metric_history.setdefault(key, deque(maxlen=WINDOW_SIZE)).append(value)
-        return {key: sum(values) / len(values) for key, values in self.metric_history.items() if values}
+    def raise_if_failed(self) -> None:
+        if self.task is not None and self.task.done() and not self.task.cancelled():
+            self.task.result()
 
     async def stop(self):
         if self.task is not None:
@@ -459,4 +556,5 @@ class InferenceMetricsCollector:
                 await self.task
             except asyncio.CancelledError:
                 pass
-            self.task = None
+            finally:
+                self.task = None

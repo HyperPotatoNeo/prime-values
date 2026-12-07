@@ -27,7 +27,7 @@ class EvalSink:
 
     def __init__(self, *, eval_envs: EvalEnvs) -> None:
         self.eval_envs = eval_envs
-        self.pending_groups: dict[uuid.UUID, list[Rollout]] = defaultdict(list)
+        self.pending_groups: dict[tuple[str, int, uuid.UUID], list[Rollout]] = defaultdict(list)
         # Bucket size IS the arrival count — ``process_group`` flushes
         # everything in without filtering
         self.pending_batches: dict[tuple[str, int], list[Rollout]] = defaultdict(list)
@@ -38,9 +38,10 @@ class EvalSink:
         env_name = rollout.env_name
         self.process_rollout(rollout)
         bkey = (env_name, rollout.eval_step)
-        self.pending_groups[rollout.group_id].append(rollout)
-        if len(self.pending_groups[rollout.group_id]) >= self.group_size_for(env_name):
-            self.process_group(rollout.group_id)
+        group_key = (env_name, rollout.eval_step, rollout.group_id)
+        self.pending_groups[group_key].append(rollout)
+        if len(self.pending_groups[group_key]) >= self.group_size_for(env_name):
+            self.process_group(group_key)
         if len(self.pending_batches[bkey]) >= self.batch_size_for(env_name):
             return self.process_batch(bkey)
         return None
@@ -91,12 +92,12 @@ class EvalSink:
 
     # ── level 2: per-group (move into batch bucket) ───────────────────────
 
-    def process_group(self, group_id: uuid.UUID) -> None:
-        group = self.pending_groups.pop(group_id, [])
+    def process_group(self, group_key: tuple[str, int, uuid.UUID]) -> None:
+        group = self.pending_groups.pop(group_key, [])
         if not group:
             return
         env_name = group[0].env_name
-        task_idx = group[0].task.idx
+        task_idx = group[0].task.data.idx
         eval_step = group[0].eval_step
         bucket = self.pending_batches[(env_name, eval_step)]
         bucket.extend(group)

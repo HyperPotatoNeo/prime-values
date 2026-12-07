@@ -1,13 +1,10 @@
 ---
 name: training
-description: Launch and monitor prime-rl training runs. Use when starting, supervising, or debugging an RL/SFT run. Routes to `start-run` (entrypoints + how to launch) and `monitor-run` (logs, metrics, check-ins).
+description: Launch and monitor Proximax RL or SFT training from the packaged source.
 ---
 
 # Training
 
-Two phases — start the run, then watch it.
+For a new run, start with [launch and configuration](start-run/SKILL.md). For an existing run, use [monitoring and recovery](monitor-run/SKILL.md). The [config guide](../configs/SKILL.md) covers overrides and composition.
 
-- **Start a run** — see `start-run/SKILL.md` for the `rl`, `sft`, and `inference` entrypoints and how to launch them (single-node, SLURM, dry-run).
-- **Monitor a run** — see `monitor-run/SKILL.md` for the runbook: how to find the output dir, what to tail, which metrics to watch, and how to restart safely.
-
-Both subskills assume the `configs` skill for config-loading mechanics.
+The [native configs](../../configs/native/README.md) cover reverse-text and the cached Reasoning Gym mix, each with a policy-only and a learned-value recipe. The RG policy-only recipe has configuration-level coverage. The [Duel package](../../packages/duel_rl/) and [shared Nemotron task](../../tasks/nemotron/) provide multi-role training and proof evaluation.

@@ -43,6 +43,10 @@ def clean_exit(func: Callable) -> Callable:
     """
     A decorator that ensures the a torch.distributed process group is properly
     cleaned up after the decorated function runs or raises an exception.
+
+    Elastic roles own bounded provider close through their canonical monitor;
+    retrying a global SDK finish could block on a late optional initializer.
+    SDK atexit/service exit is still proved by the supervisor, not by this skip.
     """
     if asyncio.iscoroutinefunction(func):
 
@@ -50,11 +54,13 @@ def clean_exit(func: Callable) -> Callable:
         async def async_wrapper(*args, **kwargs):
             try:
                 ret = await func(*args, **kwargs)
-                wandb.finish()
+                if "PRIME_ELASTIC_CONTEXT" not in os.environ:
+                    wandb.finish()
                 return ret
             except Exception:
                 get_logger().opt(exception=True).error(f"Fatal error in {func.__name__}")
-                wandb.finish(exit_code=1)
+                if "PRIME_ELASTIC_CONTEXT" not in os.environ:
+                    wandb.finish(exit_code=1)
                 # sys.exit raises SystemExit so the finally block still runs.
                 # raise alone doesn't terminate the process in an async context —
                 # the event loop swallows it and the process hangs indefinitely.
@@ -70,12 +76,20 @@ def clean_exit(func: Callable) -> Callable:
         def sync_wrapper(*args, **kwargs):
             try:
                 ret = func(*args, **kwargs)
-                wandb.finish()
+                if "PRIME_ELASTIC_CONTEXT" not in os.environ:
+                    wandb.finish()
                 return ret
             except Exception:
                 get_logger().opt(exception=True).error(f"Fatal error in {func.__name__}")
-                wandb.finish(exit_code=1)
-                # sys.exit raises SystemExit so the finally block still runs.
+                # Destroying a failed rank's process group can wait forever on
+                # collectives its peers will never join. Let torchrun reap them.
+                if dist.is_initialized():
+                    get_logger().complete()
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    os._exit(1)
+                if "PRIME_ELASTIC_CONTEXT" not in os.environ:
+                    wandb.finish(exit_code=1)
                 sys.exit(1)
             finally:
                 if dist.is_initialized():

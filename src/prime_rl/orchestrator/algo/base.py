@@ -41,15 +41,19 @@ Every *frozen* model an algorithm needs is an external endpoint it *connects to*
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from prime_rl.configs.algorithm import ActionLossType, AlgoConfig, FrozenModelConfig, GRPOAlgoConfig
+from prime_rl.configs.algorithm import ActionLossType, AlgoConfig, DuelRLAlgoConfig, FrozenModelConfig, GRPOAlgoConfig
 from prime_rl.configs.value import ValueFunctionConfig
-from prime_rl.orchestrator.algo.advantage import compute_gae
 from prime_rl.orchestrator.algo.routing import stamp_advantages, stamp_loss_routing
-from prime_rl.orchestrator.trajectories import TrainingLayout
+from prime_rl.orchestrator.trajectories import TrainingLayout, iter_trainable_branches, materialize_training_data
 from prime_rl.orchestrator.value_context import TokenPrefix
 from prime_rl.utils.logger import get_logger
+from prime_rl.value.credit import compute_value_result, sequential_value_layout, value_input
+from prime_rl.value.trajectory import ValueRewards, ValueTrajectory, snapshot_value_trajectory
 
 if TYPE_CHECKING:
     from renderers import RendererConfig
@@ -59,8 +63,35 @@ if TYPE_CHECKING:
     from prime_rl.value.client import ValueEvaluatorClient
 
 
+def validate_tokenizer_compatibility(policy_name: str, other_name: str) -> None:
+    """Physical IDs (including added tokens) must denote the same tokens in both models."""
+    if policy_name == other_name:
+        return
+    from renderers.base import load_tokenizer
+
+    policy = load_tokenizer(policy_name)
+    other = load_tokenizer(other_name)
+
+    def decoder(tokenizer):
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if backend is None:
+            raise ValueError("cannot verify token-ID decoder compatibility for distinct slow-tokenizer artifacts")
+        return backend.decoder.__getstate__() if backend.decoder is not None else None
+
+    def special_roles(tokenizer):
+        return {k: frozenset(v) if isinstance(v, list) else v for k, v in tokenizer.special_tokens_map.items()}
+
+    if (
+        decoder(policy) != decoder(other)
+        or policy.get_vocab() != other.get_vocab()
+        or special_roles(policy) != special_roles(other)
+        or policy.added_tokens_decoder != other.added_tokens_decoder
+    ):
+        raise ValueError(f"tokenizer {other_name!r} is incompatible with policy token IDs from {policy_name!r}")
+
+
 async def connect_frozen_pool(
-    config: FrozenModelConfig, *, renderer_config: RendererConfig | None = None
+    config: FrozenModelConfig, *, policy_pool: InferencePool, renderer_config: RendererConfig | None = None
 ) -> InferencePool:
     """Connect a client pool to an inline frozen model and wait for it to be
     ready. The endpoint is externally hosted — prime-rl connects and waits,
@@ -71,16 +102,42 @@ async def connect_frozen_pool(
     (sft), so the rollout carries tokens. Left as plain chat-completions
     otherwise (opd/opsd read teacher logprobs via prefill, where the train
     client type is moot)."""
-    from prime_rl.utils.client import setup_inference_pool
+    from prime_rl.utils.client import FrozenRouteError, FrozenRouteGuard, setup_inference_pool
 
+    if policy_pool is None or not policy_pool.tokenizer_name:
+        raise ValueError("tokenwise distillation requires the policy tokenizer identity")
+    guard = None
+    # A configured LoRA alias is the mutable route even before its first publication.
+    if config.name == (getattr(policy_pool, "lora_name", None) or policy_pool.model_name):
+        if (config.is_elastic and config.router_url) or getattr(policy_pool, "router_url", None):
+            raise FrozenRouteError(
+                "same-named frozen and live models require direct endpoints, so use a distinct model name with DNS routing"
+            )
+        guard = FrozenRouteGuard(config.name, policy_pool)
+        if not config.is_elastic:
+            guard.check_urls(config.base_url)
+    teacher_name = config.tokenizer_name or config.name
+    await asyncio.to_thread(validate_tokenizer_compatibility, policy_pool.tokenizer_name, teacher_name)
     get_logger().info(f"Initializing frozen model pool (model={config.name}, base_url={', '.join(config.base_url)})")
     if renderer_config is not None:
         pool = await setup_inference_pool(
-            config, model_name=config.name, train_client_type="renderer", renderer_config=renderer_config
+            config,
+            model_name=config.name,
+            train_client_type="renderer",
+            renderer_config=renderer_config,
+            tokenizer_name=teacher_name,
         )
     else:
         pool = await setup_inference_pool(config, model_name=config.name)
-    await pool.wait_for_ready(config.name)
+    try:
+        await pool.wait_for_ready(config.name)
+        if guard is not None:
+            if config.is_elastic:
+                guard.check_urls(client.base_url for client in pool.train_clients)
+            pool.frozen_route_guard = guard
+    except BaseException:
+        await pool.stop()
+        raise
     return pool
 
 
@@ -125,6 +182,8 @@ class Algorithm:
     renderer is not threaded in."""
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
+    requires_value_layout: ClassVar[bool] = False
+    value_rewards_need_group = False
 
     @property
     def minimum_group_size(self) -> int:
@@ -174,7 +233,7 @@ class Algorithm:
         ``connected_pools`` — the host closes what the algorithm opened, at
         shutdown. The live policy is never connected here; opsd receives the
         policy pool directly."""
-        pool = await connect_frozen_pool(reference)
+        pool = await connect_frozen_pool(reference, policy_pool=self.policy_pool)
         self.connected_pools.append(pool)
         return pool
 
@@ -189,31 +248,76 @@ class Algorithm:
         """Group phase, the finalized cohort, before filtering: write
         group-relative credit."""
 
+    def value_rewards(self, group: list[Rollout]) -> list[ValueRewards]:
+        """Supply one terminal payoff or independent streams of action rewards per rollout.
+
+        The default runs after arrival-time scoring. Algorithms that need sibling
+        outcomes set `value_rewards_need_group` and receive the finalized group.
+        An empty stream tuple has no eligible critic targets.
+        """
+        return [float(rollout.reward) for rollout in group]
+
+    def _attach_value_rewards(self, group: list[Rollout]) -> None:
+        trajectories = [self._value_trajectory(r) for r in group]
+        rewards = self.value_rewards(group)
+        updated = [replace(trajectory, reward=reward) for trajectory, reward in zip(trajectories, rewards, strict=True)]
+        for rollout, trajectory in zip(group, updated, strict=True):
+            rollout.value_trajectory = trajectory
+
     async def finalize_rollout(self, rollout: Rollout) -> None:
         """Arrival phase (non-virtual): rollout-local scoring as each rollout is
         tokenized."""
         if rollout.samples:
+            if self.value_evaluator is not None:
+                self._value_trajectory(rollout)  # Freeze physical ownership before policy scoring.
             await self.score_rollout(rollout)
-            if (
-                self.value_evaluator is not None
-                and self.value_config is not None
-                and self.value_config.privileged_context != "group_leave_one_out"
-            ):
-                await self._evaluate_value(rollout)
+            if self.value_evaluator is not None and not self.value_rewards_need_group:
+                self._attach_value_rewards([rollout])
+                assert self.value_config is not None and rollout.value_trajectory is not None
+                if (
+                    self.value_config.privileged_context != "group_leave_one_out"
+                    and rollout.value_trajectory.reward != ()
+                ):
+                    await self._evaluate_value(rollout)
 
-    async def finalize_group(self, rollouts: list[Rollout]) -> None:
+    async def finalize_group(
+        self,
+        rollouts: list[Rollout],
+        *,
+        build_value_prefixes: Callable[[list[Rollout], list[int]], list[TokenPrefix]] | None = None,
+    ) -> None:
         """Group phase (non-virtual): group-relative scoring, then stamp each
         sample's wire fields (the advantage stream + loss routing). After this
         the records are frozen — groups die at stamping."""
         if self.value_evaluator is not None:
             assert self.value_config is not None
             group_conditioned = self.value_config.privileged_context == "group_leave_one_out"
-            if group_conditioned and any(rollout.value_prefix is None for rollout in rollouts):
-                raise RuntimeError("group_leave_one_out value context was not attached before group finalization")
-            if group_conditioned:
-                # Peer context first becomes available here. Task-conditioned
-                # rollouts retain their arrival-time values and versions.
-                await self._evaluate_value_group(rollouts)
+            if self.value_rewards_need_group:
+                self._attach_value_rewards(rollouts)
+            if group_conditioned or self.value_rewards_need_group:
+                recipients = [i for i, r in enumerate(rollouts) if self._value_trajectory(r).reward != ()]
+                eligible = [rollouts[i] for i in recipients]
+                if group_conditioned and eligible:
+                    if build_value_prefixes is not None:
+                        prefixes = await asyncio.to_thread(build_value_prefixes, rollouts, recipients)
+                        # Finish every render and length check before attaching any prefix.
+                        conditioned = [
+                            replace(self._value_trajectory(r), prefix=prefix)
+                            for r, prefix in zip(eligible, prefixes, strict=True)
+                        ]
+                        for rollout, trajectory in zip(eligible, conditioned, strict=True):
+                            rollout.value_trajectory = trajectory
+                            rollout.value_prefix = trajectory.prefix
+                    elif any(r.value_prefix is None for r in eligible):
+                        raise RuntimeError(
+                            "group_leave_one_out value context was not attached before group finalization"
+                        )
+                    await self._evaluate_value_group(eligible)
+                elif eligible:
+                    # Independent requests retain the ordinary per-rollout token budget.
+                    async with asyncio.TaskGroup() as requests:
+                        for rollout in eligible:
+                            requests.create_task(self._evaluate_value(rollout))
         await self.score_group(rollouts)
         for rollout in rollouts:
             stamp_advantages(rollout)
@@ -223,11 +327,12 @@ class Algorithm:
     async def _evaluate_value_group(self, rollouts: list[Rollout]) -> None:
         assert self.value_evaluator is not None
         assert self.value_config is not None
+        trajectories = [self._value_trajectory(rollout) for rollout in rollouts]
         layouts = [self._sequential_value_layout(rollout) for rollout in rollouts]
         token_ids = [
-            self._value_input(sample.token_ids, rollout.value_prefix)
-            for rollout in rollouts
-            for sample in rollout.samples
+            self._value_input(sample.token_ids, trajectory.prefix)
+            for trajectory in trajectories
+            for sample in trajectory.samples
         ]
         response = await self.value_evaluator.evaluate(token_ids)
         if len(response.values) != len(token_ids):
@@ -237,8 +342,8 @@ class Algorithm:
 
         updates = []
         offset = 0
-        for rollout, layout in zip(rollouts, layouts, strict=True):
-            count = len(rollout.samples)
+        for rollout, trajectory, layout in zip(rollouts, trajectories, layouts, strict=True):
+            count = len(trajectory.samples)
             updates.append(
                 self._compute_value_result(
                     rollout,
@@ -256,53 +361,56 @@ class Algorithm:
     async def _evaluate_value(self, rollout: Rollout) -> None:
         assert self.value_evaluator is not None
         layout = self._sequential_value_layout(rollout)
+        trajectory = self._value_trajectory(rollout)
         response = await self.value_evaluator.evaluate(
-            [self._value_input(sample.token_ids, rollout.value_prefix) for sample in rollout.samples]
+            [self._value_input(sample.token_ids, trajectory.prefix) for sample in trajectory.samples]
         )
         self._assign_value_result(rollout, response.values, response.version, layout=layout)
 
+    def _value_trajectory(self, rollout: Rollout) -> ValueTrajectory:
+        trajectory = getattr(rollout, "value_trajectory", None)
+        if trajectory is None:
+            # Direct algorithm callers may supply samples without passing through the sink.
+            if self.requires_value_layout and rollout.training_layout is None:
+                physical = materialize_training_data(rollout, capture_layout=True)
+                if len(physical.samples) != len(rollout.samples) or any(
+                    given.token_ids != expected.token_ids or given.mask != expected.mask
+                    for given, expected in zip(rollout.samples, physical.samples)
+                ):
+                    raise ValueError("value reward streams require the original physical training samples")
+                rollout.training_layout = physical.layout
+            branches = list(iter_trainable_branches(rollout))
+            sampled_masks = (
+                [branch.sampled_mask for branch, _ in branches]
+                if branches
+                else [sample.mask for sample in rollout.samples]
+            )
+            trajectory = snapshot_value_trajectory(
+                rollout.samples,
+                sampled_masks=sampled_masks,
+                layout=rollout.training_layout,
+                reward=rollout.reward,
+                prefix=rollout.value_prefix,
+                env_name=rollout.env_name,
+                group_id=str(rollout.group_id),
+                policy_version=rollout.policy_version,
+            )
+            rollout.value_trajectory = trajectory
+        return trajectory
+
     def _value_input(self, token_ids: list[int], prefix: TokenPrefix | None = None) -> list[int]:
         assert self.value_config is not None and self.value_config.model is not None
-        if prefix is not None:
-            return prefix.apply(token_ids)
-        return token_ids[: self.value_config.model.seq_len]
+        return value_input(token_ids, prefix, self.value_config.model.seq_len)
 
     def _sequential_value_layout(self, rollout: Rollout) -> TrainingLayout | None:
-        """Return generation order when configured credit must cross branches."""
         assert self.value_config is not None
-        config = cast(GRPOAlgoConfig, self.config)
-        needs_stitching = (
-            self.value_config.gamma < 1.0
-            or self.value_config.value_target_lambda < 1.0
-            or (config.baseline.uses_policy_gae and self.value_config.gae_lambda < 1.0)
+        config = cast(GRPOAlgoConfig | DuelRLAlgoConfig, self.config)
+        return sequential_value_layout(
+            self._value_trajectory(rollout),
+            self.value_config,
+            uses_policy_gae=config.baseline.uses_policy_gae,
+            branch_semantics=getattr(config, "branch_semantics", None),
         )
-        if len(rollout.samples) <= 1 or not needs_stitching:
-            return None
-        if config.branch_semantics != "sequential":
-            raise ValueError(
-                "temporal value credit over multiple branches requires "
-                "algo.branch_semantics='sequential'; "
-                f"env={rollout.env_name!r}, group={rollout.group_id}, "
-                f"branches={len(rollout.samples)}, gamma={self.value_config.gamma}, "
-                f"gae_lambda={self.value_config.gae_lambda}, "
-                f"value_target_lambda={self.value_config.value_target_lambda}"
-            )
-        layout = rollout.training_layout
-        assert layout is not None
-        assert self.value_config.model is not None
-        if rollout.value_prefix is not None:
-            return layout
-        visible_lengths = [min(len(sample.token_ids), self.value_config.model.seq_len) for sample in rollout.samples]
-        for span in layout.trainable_spans:
-            end = span.sample_start + span.length
-            visible_length = visible_lengths[span.sample_index]
-            if end > visible_length:
-                raise ValueError(
-                    "sequential temporal credit requires every trainable token to be visible "
-                    f"to the critic; sample {span.sample_index} span [{span.sample_start}, {end}) "
-                    f"exceeds visible length {visible_length}"
-                )
-        return layout
 
     def _assign_value_result(
         self,
@@ -330,69 +438,6 @@ class Algorithm:
         layout: TrainingLayout | None = None,
     ) -> tuple[list[list[float]], list[list[float]], list[list[float]]]:
         assert self.value_config is not None
-        if len(predictions) != len(rollout.samples):
-            raise ValueError(
-                f"value evaluator returned {len(predictions)} branches for rollout with {len(rollout.samples)} samples"
-            )
         if layout is None:
             layout = self._sequential_value_layout(rollout)
-        projected_predictions: list[list[float]] = []
-        for sample, values in zip(rollout.samples, predictions, strict=True):
-            value_input = self._value_input(sample.token_ids, rollout.value_prefix)
-            if len(values) != len(value_input):
-                if rollout.value_prefix is None:
-                    raise ValueError(
-                        f"value evaluator returned {len(values)} tokens for truncated value input of {len(value_input)}"
-                    )
-                raise ValueError(
-                    f"value evaluator returned {len(values)} tokens for conditioned value input of {len(value_input)}"
-                )
-            projected = rollout.value_prefix.project(values) if rollout.value_prefix is not None else values
-            projected_predictions.append(projected)
-
-        if layout is None:
-            advantages: list[list[float]] = []
-            returns: list[list[float]] = []
-            for sample, projected in zip(rollout.samples, projected_predictions, strict=True):
-                value_length = len(projected)
-                sample_advantages, sample_returns = compute_gae(
-                    reward=float(rollout.reward),
-                    values=projected,
-                    mask=sample.mask[:value_length],
-                    gamma=self.value_config.gamma,
-                    gae_lambda=self.value_config.gae_lambda,
-                    value_target_lambda=self.value_config.value_target_lambda,
-                )
-                padding = len(sample.token_ids) - value_length
-                advantages.append(sample_advantages + [0.0] * padding)
-                returns.append(sample_returns + [0.0] * padding)
-        else:
-            flat_values = [
-                value
-                for span in layout.trainable_spans
-                for value in projected_predictions[span.sample_index][
-                    span.sample_start : span.sample_start + span.length
-                ]
-            ]
-            flat_advantages, flat_returns = compute_gae(
-                reward=float(rollout.reward),
-                values=flat_values,
-                mask=[True] * len(flat_values),
-                gamma=self.value_config.gamma,
-                gae_lambda=self.value_config.gae_lambda,
-                value_target_lambda=self.value_config.value_target_lambda,
-            )
-            advantages = [[0.0] * len(sample.token_ids) for sample in rollout.samples]
-            returns = [[0.0] * len(sample.token_ids) for sample in rollout.samples]
-            offset = 0
-            for span in layout.trainable_spans:
-                end = offset + span.length
-                sample_end = span.sample_start + span.length
-                advantages[span.sample_index][span.sample_start : sample_end] = flat_advantages[offset:end]
-                returns[span.sample_index][span.sample_start : sample_end] = flat_returns[offset:end]
-                offset = end
-        value_predictions = [
-            values + [0.0] * (len(sample.token_ids) - len(values))
-            for sample, values in zip(rollout.samples, projected_predictions, strict=True)
-        ]
-        return value_predictions, advantages, returns
+        return compute_value_result(self._value_trajectory(rollout), predictions, self.value_config, layout=layout)

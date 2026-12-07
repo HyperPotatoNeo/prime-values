@@ -27,14 +27,18 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Literal
+from itertools import chain
+from typing import TYPE_CHECKING, Literal
 
 import verifiers.v1 as vf
 from aiolimiter import AsyncLimiter
 
 from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs
+from prime_rl.orchestrator.episodes import UnsupportedEpisodeError
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.train_source import TrainSource
 from prime_rl.orchestrator.types import (
@@ -44,9 +48,47 @@ from prime_rl.orchestrator.types import (
     Rollout,
     RolloutKind,
 )
-from prime_rl.utils.async_utils import safe_cancel, safe_cancel_all
+from prime_rl.orchestrator.wire_compat import canonical_duel_fields
 from prime_rl.utils.client import InferencePool, client_identity
 from prime_rl.utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from prime_rl.duel.credit_audit import DuelCreditAudit
+
+
+def _cancel_requests(tasks: list[asyncio.Task]) -> asyncio.Future | None:
+    if not tasks:
+        return None
+    for task in tasks:
+        if not task.done() and not task.cancelling():
+            task.cancel()
+    return asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _join_cancelled_requests(drain: asyncio.Future | None) -> None:
+    # Parent cancellation must leave the request's abort handler able to finish
+    # before its serving pin is released.
+    if drain is None:
+        return
+    interrupted = False
+    while not drain.done():
+        try:
+            await asyncio.shield(drain)
+        except asyncio.CancelledError:
+            interrupted = True
+    if interrupted:
+        raise asyncio.CancelledError
+
+
+def _failure_rollout(group: GroupState | None, task_idx: int, *, cancelled: bool = False) -> Rollout:
+    """A non-trainable accounting marker retaining the dispatched task's owned data."""
+    payload = deepcopy(group.task_data) if group is not None and group.task_data is not None else {"idx": task_idx}
+    return Rollout(
+        task=vf.TraceTask(type="DispatchTask", data=vf.WireTaskData.model_validate(payload)),
+        agent=vf.AgentInfo(config=vf.AgentConfig(), trainable=False),
+        errors=[vf.Error(type="Cancelled", message="Off-policy cancel")] if cancelled else [],
+        stop_condition="error" if cancelled else None,
+    )
 
 
 class DispatcherMode(Enum):
@@ -120,6 +162,9 @@ class RolloutDispatcher:
     ``out_q``. The watcher drives ``on_version_pending`` for off-policy
     cancellation; the orchestrator triggers eval epochs."""
 
+    credit_audit: DuelCreditAudit | None = None
+    replay_groups: dict[uuid.UUID, list[str]] | None = None
+
     def __init__(
         self,
         *,
@@ -132,7 +177,11 @@ class RolloutDispatcher:
         max_inflight_rollouts: int,
         tasks_per_minute: float | None,
         max_off_policy_steps: int,
+        credit_audit: DuelCreditAudit | None = None,
+        replay_groups: dict[uuid.UUID, list[str]] | None = None,
     ) -> None:
+        self.credit_audit = credit_audit
+        self.replay_groups = replay_groups
         self.policy = policy
         self.train_envs = train_envs
         self.eval_envs = eval_envs
@@ -154,6 +203,7 @@ class RolloutDispatcher:
 
         # Bounded so the dispatcher backpressures on a slow sink
         self.out_q: asyncio.Queue[Rollout] = asyncio.Queue(maxsize=max(8, self.max_inflight))
+        self._interrupted_audit_deliveries: list[tuple[uuid.UUID, int]] = []
 
         self.mode: DispatcherMode = DispatcherMode.PREFER_TRAIN
         # Set by the orchestrator after the final train step; pipeline then
@@ -261,10 +311,14 @@ class RolloutDispatcher:
 
     async def stop(self) -> None:
         self.stopped.set()
-        await self.cancel_inflight_rollouts()
-        if self.task is not None:
-            await safe_cancel(self.task)
-            self.task = None
+        try:
+            await self.cancel_inflight_rollouts()
+        finally:
+            if self.task is not None:
+                try:
+                    await _join_cancelled_requests(_cancel_requests([self.task]))
+                finally:
+                    self.task = None
 
     async def on_version_pending(self, step: int) -> None:
         """Bump off-policy counters and drop groups past
@@ -344,7 +398,7 @@ class RolloutDispatcher:
         group (keeps prefix-cache hits); otherwise open a fresh group from
         the corresponding source. Returns False if nothing could be
         scheduled."""
-        if kind == "train" and self.train_scheduling_disabled:
+        if self.stopped.is_set() or (kind == "train" and self.train_scheduling_disabled):
             return False
         envs = self.train_envs if kind == "train" else self.eval_envs
         if envs is None:
@@ -362,6 +416,8 @@ class RolloutDispatcher:
         if fresh is None:
             return False
         gid = uuid.uuid4()
+        if self.credit_audit is not None and kind == "train":
+            self.credit_audit.issue(gid, fresh)
         self.groups[gid] = fresh
         return await self.schedule_group_rollout(gid, fresh)
 
@@ -379,17 +435,24 @@ class RolloutDispatcher:
             return None
 
         env_name = example["env_name"]
-        group_size = envs.get(env_name).config.group_size
+        env = envs.get(env_name).config
+        group_size = env.group_size
+        task_config = getattr(example.get("task"), "config", None)
+        if task_config is None and getattr(env, "env", None) is not None:
+            # Index-only sources dispatch by environment configuration.
+            task_config = getattr(env.env.taskset, "task", None)
         eval_step: int | None = example.get("eval_step") if kind == "eval" else None
 
         return GroupState(
             kind=kind,
             env_name=env_name,
             task_idx=example["task_idx"],
+            task_data=example["task"].data.model_dump(mode="json") if "task" in example else None,
             rollouts_to_schedule=group_size,
             target_rollouts=group_size,
             eval_step=eval_step,
             policy_version_at_start=self.policy.version,
+            slot_metrics=getattr(task_config, "slot_metrics", {}),
         )
 
     async def schedule_group_rollout(self, group_id: uuid.UUID, group: GroupState) -> bool:
@@ -399,10 +462,13 @@ class RolloutDispatcher:
         ready, no permits). Returns True after issuing one task — the caller
         loops to keep scheduling.
         """
-        # Train rollouts use the env sampler's pool via the
-        # renderer/token train client. Eval always evaluates the policy and
-        # goes through the eval client (chat-completions) — the same path the
-        # legacy orchestrator used, so eval scores stay comparable.
+        env_collection = self.train_envs if group.kind == "train" else self.eval_envs
+        if env_collection is None:
+            return False
+        env = env_collection.get(group.env_name)
+        # Eval remains policy-sourced. Token-aware tasks can explicitly request
+        # the same renderer geometry as training without entering a training sink.
+        token_eval = group.kind == "eval" and env.config.use_train_client
         if group.kind == "eval":
             pool, model_name = self.policy_pool, self.policy.model_name
             live_sourced = True
@@ -411,23 +477,22 @@ class RolloutDispatcher:
 
         # Pin a single client per group to keep prefix-cache hits
         if group.pinned_client is None:
-            if group.kind == "eval":
+            if group.kind == "eval" and not token_eval:
                 client = await pool.get_eval_client()
             else:
                 load = Counter(
                     client_identity(m.client_config) for m in self.inflight.values() if m.client_config is not None
                 )
                 client = await pool.select_train_client(load)
-            if group_id not in self.groups:
+            if self.groups.get(group_id) is not group:
                 return False
             group.pinned_client = client
+            pin = getattr(pool, "pin_group", None)
+            if pin is not None:
+                pin(group_id, client)
         else:
             client = group.pinned_client
 
-        env_collection = self.train_envs if group.kind == "train" else self.eval_envs
-        if env_collection is None:
-            return False
-        env = env_collection.get(group.env_name)
         # Frozen-sourced train rollouts hit a frozen pool; salting per policy
         # version would invalidate its prefix cache every weight update for
         # no reason.
@@ -436,10 +501,16 @@ class RolloutDispatcher:
         else:
             cache_salt = None
 
+        permits = group.rollouts_to_schedule if env.requires_group_scoring else 1
+        await self.acquire(permits)
+        # The group owns every unscheduled slot until its request can be
+        # registered. A stop or drain may remove the group during the limiter wait.
+        if self.groups.get(group_id) is not group:
+            self.release(permits)
+            return False
+        group.rollouts_to_schedule -= permits
+        rollout_slot = group.rollouts_to_schedule
         if env.requires_group_scoring:
-            permits = group.rollouts_to_schedule
-            group.rollouts_to_schedule = 0
-            await self.acquire(permits)
             task: asyncio.Task = asyncio.create_task(
                 env.run_group(
                     client=client,
@@ -450,15 +521,25 @@ class RolloutDispatcher:
                 )
             )
         else:
-            permits = 1
-            group.rollouts_to_schedule -= 1
-            await self.acquire(permits)
+            task_data = group.task_data
+            # Producers that declare this field opt into stable per-slot replay.
+            if task_data is not None:
+                task_data = canonical_duel_fields(task_data)
+                for field in ("duel_rl_attempt_id", "proof_attempt_id"):
+                    if field in task_data:
+                        task_data = {**task_data, field: f"{group_id}:{rollout_slot}"}
+            replay = {}
+            if self.replay_groups is not None and group.kind == "train":
+                self.replay_groups.setdefault(group_id, [])
+                replay["sampler_replay_group"] = group_id.hex
             task = asyncio.create_task(
                 env.run_rollout(
                     client=client,
                     task_idx=group.task_idx,
+                    task_data=task_data,
                     model_name=model_name,
                     cache_salt=cache_salt,
+                    **replay,
                 )
             )
 
@@ -470,16 +551,19 @@ class RolloutDispatcher:
             rollout_count=permits,
             client_config=client,
             eval_step=group.eval_step,
+            first_slot=rollout_slot,
         )
         return True
 
     async def acquire(self, n: int) -> None:
         """Reserve ``n`` permits + rate-limit each one. Caller must precheck
         ``available_permits >= n``; this is not a blocking acquire."""
-        for _ in range(n):
-            if self.rate_limiter is not None:
+        if self.rate_limiter is not None:
+            for _ in range(n):
                 await self.rate_limiter.acquire()
-            self.inflight_permits += 1
+        # Publish the reservation atomically. Cancellation during a multi-slot
+        # throttle wait has no live permit or request for the caller to release.
+        self.inflight_permits += n
 
     def release(self, n: int) -> None:
         self.inflight_permits -= n
@@ -488,8 +572,8 @@ class RolloutDispatcher:
         """Emit every dispatched rollout exactly once to ``out_q``. Task
         exceptions synthesize ``meta.rollout_count`` error markers so the
         sink's count-to-``group_size`` finalization still triggers.
-        Cancelled tasks (popped by ``drop_group``) raise ``CancelledError``
-        and are discarded — ``drop_group`` already emitted their markers.
+        Dispatcher-owned cancellation claims its slots before stopping the
+        requests. A producer that cancels itself still owes every slot.
         """
         meta = self.inflight.pop(task, None)
         if meta is None:
@@ -499,23 +583,30 @@ class RolloutDispatcher:
 
         is_synth_exception = False
         try:
+            if task.cancelled():
+                raise RuntimeError("Rollout producer cancelled before returning its dispatched slots")
             result = task.result()
             rollouts: list[Rollout] = result if isinstance(result, list) else [result]
-        except asyncio.CancelledError:
-            return
+            if len(rollouts) != meta.rollout_count:
+                raise ValueError(f"Rollout producer returned {len(rollouts)} results for {meta.rollout_count} slots")
+        except UnsupportedEpisodeError:
+            raise
         except Exception as exc:
             get_logger().warning(f"Rollout task failed in group {meta.group_id} ({meta.env_name}): {exc!r}")
             task_idx = group.task_idx if group is not None else -1
-            rollouts = [Rollout(task=vf.Task(idx=task_idx, prompt=None)) for _ in range(meta.rollout_count)]
+            rollouts = [_failure_rollout(group, task_idx) for _ in range(meta.rollout_count)]
             for r in rollouts:
-                r.capture_error(exc)
+                r.record_error(exc)
+                r.stop("error", override=True)
             is_synth_exception = True
 
-        for r in rollouts:
+        remaining = enumerate(rollouts, start=meta.first_slot)
+        for slot, r in remaining:
             if not r.has_error and r.num_turns == 0:
                 # Empty trajectory: promote to an explicit error so the sink
                 # treats it like any other failure
                 r.errors.append(vf.Error(type="EmptyTrajectory", message="Rollout returned with no trajectory steps"))
+                r.ok = False
                 get_logger().warning(f"Empty trajectory in group {meta.group_id} ({meta.env_name})")
             if r.has_error:
                 self.metrics.record_error(kind=meta.kind, env_name=meta.env_name)
@@ -523,29 +614,65 @@ class RolloutDispatcher:
                     get_logger().warning(
                         f"Rollout failed in group {meta.group_id} ({meta.env_name}) — {r.error.type}: {r.error.message}"
                     )
-            await self.emit_rollout(meta, group, r)
+            try:
+                await self.emit_rollout(meta, group, r, slot=slot)
+            except asyncio.CancelledError:
+                for undelivered_slot, _ in remaining:
+                    self._remember_interrupted_delivery(meta, undelivered_slot)
+                raise
 
-    async def emit_rollout(self, meta: InflightRollout, group: GroupState | None, rollout: Rollout) -> None:
+    async def emit_rollout(
+        self,
+        meta: InflightRollout,
+        group: GroupState | None,
+        rollout: Rollout,
+        *,
+        slot: int,
+        dispatched: bool = True,
+    ) -> None:
         """Stamp prime-rl metadata onto the completed rollout and put it on ``out_q``.
         Pops the group from ``self.groups`` once every member has been emitted."""
         eval_step = meta.eval_step
         policy_version = meta.policy_version
         if group is not None:
+            for key, value in group.slot_metrics.items():
+                if rollout.metrics.setdefault(key, value) != value:
+                    raise ValueError(f"Rollout disagrees with dispatched task metric {key!r}")
             eval_step = group.eval_step
             policy_version = group.policy_version_at_start
             group.emitted += 1
             if group.emitted >= group.target_rollouts:
-                self.groups.pop(meta.group_id, None)
+                removed = self.groups.pop(meta.group_id, None)
+                if removed is not None:
+                    self._release_group_pin(meta.group_id, group)
 
         rollout.kind = meta.kind
         rollout.env_name = meta.env_name
         rollout.group_id = meta.group_id
         rollout.policy_version = policy_version
         rollout.off_policy_steps = meta.off_policy_steps
+        if self.credit_audit is not None and meta.kind == "train":
+            rollout.credit_audit_slot = slot
+            self.credit_audit.arrive(rollout, dispatched=dispatched)
         if meta.kind == "eval":
             assert eval_step is not None, "eval rollout missing eval_step"
             rollout.eval_step = eval_step
-        await self.out_q.put(rollout)
+        try:
+            await self.out_q.put(rollout)
+        except asyncio.CancelledError:
+            self._remember_interrupted_delivery(meta, slot)
+            raise
+
+    def _remember_interrupted_delivery(self, meta: InflightRollout, slot: int) -> None:
+        if self.credit_audit is not None and meta.kind == "train":
+            self._interrupted_audit_deliveries.append((meta.group_id, slot))
+
+    def finish_audit_deliveries(self) -> None:
+        """Settle slots whose producers were cancelled while the output queue was full."""
+        interrupted, self._interrupted_audit_deliveries = self._interrupted_audit_deliveries, []
+        if self.credit_audit is not None:
+            for group_id, slot in interrupted:
+                self.credit_audit.cancel_slots(group_id, slot, 1, "cancelled_delivery")
 
     async def drop_group(self, group_id: uuid.UUID) -> int:
         """Cancel remaining in-flight tasks for this group and emit a
@@ -568,27 +695,17 @@ class RolloutDispatcher:
             self.release(meta.rollout_count)
             claimed.append((task, meta))
 
-        tasks_to_cancel = [task for task, _ in claimed]
+        drain = _cancel_requests([task for task, _ in claimed])
         inflight_cancelled = sum(meta.rollout_count for _, meta in claimed)
         last_meta: InflightRollout | None = claimed[-1][1] if claimed else None
-        for _, meta in claimed:
-            for _ in range(meta.rollout_count):
-                trace = Rollout(
-                    task=vf.Task(idx=task_idx, prompt=None),
-                    errors=[vf.Error(type="Cancelled", message="Off-policy cancel")],
-                    stop_condition="error",
-                )
-                await self.emit_rollout(meta, group, trace)
-
-        # For non-group-scoring envs, the group may have rollouts that
-        # were never dispatched (``rollouts_to_schedule > 0``). Emit
-        # markers for those too so the sink hits ``target_rollouts``
-        #
-        # ``last_meta`` can be ``None`` if the only inflight task for this
-        # group completed naturally between ``on_version_pending``'s snapshot
-        # and us reaching it — synthesize a stand-in from the group state
-        unscheduled_cancelled = 0
-        if group is not None and group.rollouts_to_schedule > 0:
+        remaining: Iterator[tuple[InflightRollout, int, bool]] = (
+            (meta, slot, True)
+            for _, meta in claimed
+            for slot in range(meta.first_slot, meta.first_slot + meta.rollout_count)
+        )
+        # Unscheduled slots also need markers so the sink can finish the group.
+        unscheduled_cancelled = group.rollouts_to_schedule if group is not None else 0
+        if group is not None and unscheduled_cancelled:
             fallback_meta = last_meta or InflightRollout(
                 kind=group.kind,
                 env_name=group.env_name,
@@ -597,57 +714,80 @@ class RolloutDispatcher:
                 rollout_count=1,
                 eval_step=group.eval_step,
             )
-            unscheduled_cancelled = group.rollouts_to_schedule
-            for _ in range(unscheduled_cancelled):
-                trace = Rollout(
-                    task=vf.Task(idx=task_idx, prompt=None),
-                    errors=[vf.Error(type="Cancelled", message="Off-policy cancel")],
-                    stop_condition="error",
-                )
-                await self.emit_rollout(fallback_meta, group, trace)
+            remaining = chain(remaining, ((fallback_meta, slot, False) for slot in range(unscheduled_cancelled)))
 
         cancelled = inflight_cancelled + unscheduled_cancelled
-        if cancelled > 0:
-            meta_for_log = last_meta or (
-                InflightRollout(
-                    kind=group.kind,
-                    env_name=group.env_name,
-                    group_id=group_id,
-                    policy_version=group.policy_version_at_start if group else 0,
-                    rollout_count=1,
-                    eval_step=group.eval_step,
-                )
-                if group is not None
-                else None
-            )
-            if meta_for_log is not None:
-                self.metrics.record_cancellation(kind=meta_for_log.kind, env_name=meta_for_log.env_name, n=cancelled)
+        owner = group or last_meta
+        try:
+            # Count slots when claimed, even if delivery or the backend abort is interrupted.
+            if cancelled and owner is not None:
+                self.metrics.record_cancellation(kind=owner.kind, env_name=owner.env_name, n=cancelled)
                 get_logger().debug(
-                    f"drain {meta_for_log.kind} | group={str(group_id)[:8]} env={meta_for_log.env_name} | "
+                    f"drain {owner.kind} | group={str(group_id)[:8]} env={owner.env_name} | "
                     f"cancelled={cancelled} (inflight={inflight_cancelled} unscheduled={unscheduled_cancelled})"
                 )
-
-        if tasks_to_cancel:
-            await safe_cancel_all(tasks_to_cancel)
+            for meta, slot, dispatched in remaining:
+                trace = _failure_rollout(group, task_idx, cancelled=True)
+                await self.emit_rollout(meta, group, trace, slot=slot, dispatched=dispatched)
+        except asyncio.CancelledError:
+            for meta, slot, _ in remaining:
+                self._remember_interrupted_delivery(meta, slot)
+            raise
+        finally:
+            try:
+                await _join_cancelled_requests(drain)
+            finally:
+                if group is not None:
+                    self._release_group_pin(group_id, group)
         return cancelled
+
+    def _release_group_pin(self, group_id, group):
+        if getattr(getattr(self, "policy_pool", None), "allocation_owned", False) is not True:
+            return
+        pool = self.policy_pool if group.kind == "eval" else self._train_pool_for(group.env_name)[0]
+        release = getattr(pool, "release_group", None)
+        if release is not None:
+            release(group_id)
+
+    async def _finish_cancelled_requests(
+        self,
+        inflight: list[tuple[asyncio.Task, InflightRollout]],
+        groups: list[tuple[uuid.UUID, GroupState]],
+        reason: Literal["cancelled", "drain"],
+    ) -> None:
+        try:
+            await _join_cancelled_requests(_cancel_requests([task for task, _ in inflight]))
+        finally:
+            for group_id, group in groups:
+                self._release_group_pin(group_id, group)
+            # The aborts have finished even if their caller was itself cancelled.
+            if self.credit_audit is not None:
+                for _, meta in inflight:
+                    if meta.kind == "train":
+                        self.credit_audit.cancel_slots(
+                            meta.group_id, meta.first_slot, meta.rollout_count, f"{reason}_inflight"
+                        )
+                for group_id, group in groups:
+                    if group.kind == "train":
+                        self.credit_audit.cancel_slots(group_id, 0, group.rollouts_to_schedule, f"{reason}_unscheduled")
 
     async def cancel_inflight_rollouts(self) -> None:
         """Cancel all in-flight rollouts. Used on shutdown — doesn't emit
         markers since the sinks are being torn down anyway."""
-        for meta in self.inflight.values():
+        inflight = list(self.inflight.items())
+        self.inflight.clear()
+        groups = list(self.groups.items())
+        self.groups.clear()
+        for _, meta in inflight:
             self.metrics.record_cancellation(kind=meta.kind, env_name=meta.env_name, n=meta.rollout_count)
             self.release(meta.rollout_count)
-        tasks = list(self.inflight.keys())
-        self.inflight.clear()
-        self.groups.clear()
-        if tasks:
-            await safe_cancel_all(tasks)
+        await self._finish_cancelled_requests(inflight, groups, "cancelled")
 
     async def cancel_inflight_train_rollouts(self) -> int:
         """Cancel in-flight train rollouts, leaving eval alone. Used by the
         orchestrator at ``max_steps`` so triggered eval can still complete
         through the pipeline while wasted train inference is short-circuited."""
-        train_tasks: list[asyncio.Task] = []
+        train_tasks: list[tuple[asyncio.Task, InflightRollout]] = []
         train_group_ids: set[uuid.UUID] = set()
         cancelled = 0
         for task, meta in list(self.inflight.items()):
@@ -657,12 +797,12 @@ class RolloutDispatcher:
             self.release(meta.rollout_count)
             self.metrics.record_cancellation(kind="train", env_name=meta.env_name, n=meta.rollout_count)
             cancelled += meta.rollout_count
-            train_tasks.append(task)
+            train_tasks.append((task, meta))
             train_group_ids.add(meta.group_id)
-        for gid in train_group_ids:
-            self.groups.pop(gid, None)
-        if train_tasks:
-            await safe_cancel_all(train_tasks)
+        # A train group may be waiting for its very first client or rate permit.
+        train_group_ids.update(gid for gid, group in self.groups.items() if group.kind == "train")
+        groups = [(gid, self.groups.pop(gid)) for gid in train_group_ids if gid in self.groups]
+        await self._finish_cancelled_requests(train_tasks, groups, "drain")
         return cancelled
 
     # ── metrics ────────────────────────────────────────────────────────────

@@ -1,43 +1,5 @@
-# math-python
+# Math with Python historical recipe
 
-## Setup
+The [training config](math_python.toml) uses the earlier Verifiers `math-python` environment with `Qwen/Qwen3-4B-Instruct-2507`. The environment gave the model a Python sandbox with NumPy and SymPy. The original setup used an editable `math_python` package from the [Prime Intellect Verifiers repository](https://github.com/PrimeIntellect-ai/verifiers) and recorded `71006c` as its Verifiers revision. Proximax’s native runtime rejects this environment declaration. [Compatibility inventory](../compatibility.json) · [Native training profiles](../native/README.md)
 
-CLone `verifiers`
-
-```bash
-cd ~ && curl -sSL https://raw.githubusercontent.com/PrimeIntellect-ai/verifiers/main/scripts/install.sh | bash && cd -
-```
-
-Install the environment as local packages
-
-```bash
-uv pip install -e ~/verifiers/environments/math_python
-```
-
-This will automatically install the environment, and a pinned verifiers commit (`71006c`) which includes necessary changes to the PythonEnv.
-
-## Eval
-
-Get a quick vibe-check of the model
-
-```bash
-vllm serve Qwen/Qwen3-4B-Instruct-2507 --enable-auto-tool-choice --tool-call-parser hermes --max-model-len 8192
-```
-
-```bash
-uv run --no-sync vf-eval math-python -n 16 -r 1 -c -1 -v -m Qwen/Qwen3-4B-Instruct-2507 -b http://localhost:8000/v1 -a '{"dataset_name": "PrimeIntellect/Hendrycks-Math", "dataset_subset": "default"}' -t 512
-```
-
-## RL
-
-Again, make sure to have installed the environment as local packages from verifiers
-
-```bash
-uv pip install -e ~/verifiers/environments/math_python
-```
-
-Then, run RL in debug mode (small batch size, limited turns, 2 GPUs, etc.)
-
-```bash
-uv run --no-sync rl @ configs/math_python/math_python.toml --log.level debug
-```
+The original standalone evaluation sampled one answer on each of 16 Hendrycks MATH problems through `vf-eval math-python`, with Hermes tool calls, an 8,192-token serving window and a 512-token completion cap. The training TOML uses a 4,096-token window, a 512-token completion cap, batches of 512 rollouts, groups of 16 and a 300-update limit. The historical launch flag `--log.level debug` controls log verbosity.

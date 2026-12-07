@@ -74,3 +74,21 @@ def test_routed_experts_checkpointing_patches_local_and_global_helpers():
     set_selective_activation_checkpointing(layer, ["routed_experts"])
 
     assert getattr(layer.mlp, _PATCHED_METHODS_ATTR) == frozenset({"_run_local_routed_experts", "_run_routed_experts"})
+
+
+def test_selective_mlp_replays_adapter_dropout_in_backward():
+    import copy
+
+    import torch
+
+    torch.manual_seed(7)
+    reference = nn.Sequential(nn.Linear(4, 7), nn.Dropout(0.4), nn.GELU(), nn.Linear(7, 2))
+    layer = nn.Module()
+    layer.mlp = copy.deepcopy(reference)
+    set_selective_activation_checkpointing(layer, ["mlp"])
+    inputs = torch.ones(3, 4)
+    for mlp in (reference, layer.mlp):
+        torch.manual_seed(11)
+        mlp(inputs).square().sum().backward()
+    for first, second in zip(reference.parameters(), layer.mlp.parameters(), strict=True):
+        torch.testing.assert_close(first.grad, second.grad, rtol=0, atol=0)

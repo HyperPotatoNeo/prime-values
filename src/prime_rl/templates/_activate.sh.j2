@@ -1,0 +1,9 @@
+cd "$PROJECT_DIR" || exit 1
+if [ -f .env ]; then source .env || exit 1; fi
+# Each node uses the environment prepared for this checkout. uv and direct child
+# commands must resolve the same executables, including with a node-local venv.
+UV_PROJECT_ENVIRONMENT=$(cd -- "${UV_PROJECT_ENVIRONMENT:-.venv}" && pwd -P) || exit 1
+export UV_PROJECT_ENVIRONMENT
+source "$UV_PROJECT_ENVIRONMENT/bin/activate" || exit 1
+export UV_NO_SYNC=1
+cd "$RUN_WORKDIR" || exit 1

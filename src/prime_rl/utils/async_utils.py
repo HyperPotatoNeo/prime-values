@@ -22,6 +22,33 @@ async def safe_cancel_all(tasks: list[asyncio.Task]) -> None:
     await asyncio.gather(*[safe_cancel(task) for task in tasks])
 
 
+def cancel_scoring_tasks(tasks: list[asyncio.Task]) -> None:
+    for task in tasks:
+        if not task.done() and not task.cancelling():
+            task.cancel()
+
+
+async def wait_for_scoring(tasks: list[asyncio.Task], *, reference_cleanup: set[asyncio.Future] | None = None) -> None:
+    """Propagate the first error promptly. The sink owns rollout tasks until shutdown.
+
+    Nested reference calls use their algorithm's cleanup set to retain the drain
+    after their rollout task exits. Shutdown joins them before closing the clients.
+    """
+    if not tasks:
+        return
+    group = asyncio.gather(*tasks)
+    try:
+        await asyncio.shield(group)
+    except BaseException:
+        cancel_scoring_tasks(tasks)
+        # Retrieve later errors, including the group result if its waiter was cancelled.
+        drain = asyncio.gather(group, *tasks, return_exceptions=True)
+        if reference_cleanup is not None:
+            reference_cleanup.add(drain)
+            drain.add_done_callback(reference_cleanup.discard)
+        raise
+
+
 class EventLoopLagMonitor:
     """Monitors how busy the main event loop is by timing short sleeps.
 

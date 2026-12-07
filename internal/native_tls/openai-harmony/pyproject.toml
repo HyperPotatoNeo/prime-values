@@ -1,0 +1,43 @@
+[build-system]
+requires = ["maturin @ https://files.pythonhosted.org/packages/0a/dc/e77f490557cb5e045a75c3d18a7965425ac576235c970dfff4d903eb2c74/maturin-1.16.0-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.musllinux_1_1_x86_64.whl#sha256=837db2f4d93d4899c3ac393fb3cc9eebf35b6002336e5d574f4a4fb6c49fe283", "cmake @ https://files.pythonhosted.org/packages/7e/d5/664ea06d01864f25d6067f09fa218404e4d588edd5e495135ac91429fecb/cmake-4.4.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=f773a0544c66370408f451acd487c2c643b0dfebb48c5d64f3638bc1bb820238"]
+build-backend = "backend"
+backend-path = ["."]
+
+[project]
+name = "openai-harmony"
+requires-python = ">=3.8"
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: Implementation :: PyPy",
+]
+version = "0.0.8+proximax.tls1"
+dependencies = ["pydantic>=2.11.7"]
+description = "OpenAI's response format for its open-weight model series gpt-oss"
+readme = "README.md"
+
+[project.optional-dependencies]
+demo = ["uvicorn", "fastapi"]
+
+[tool.maturin]
+locked = true
+frozen = true
+compatibility = "linux"
+features = ["python-binding", "pyo3/extension-module"]
+module-name = "openai_harmony"
+python-source = "python"
+
+[tool.pytest.ini_options]
+# Only collect tests from the top-level tests directory
+testpaths = ["tests"]
+
+[tool.uv]
+cache-keys = [
+    { file = "**/*" },
+    { file = "../sources.json" },
+    { file = "../toolchain.json" },
+    { file = "../prepare.py" },
+    { file = "../verify.py" },
+    { file = "../maturin_backend.py" },
+    { env = "PRIME_NATIVE_TLS_PROFILE" },
+]

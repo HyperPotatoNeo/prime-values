@@ -1,48 +1,50 @@
 #!/bin/bash
 
-#SBATCH --job-name={{ job_name }}
+#SBATCH --chdir={{ submit_dir | sbatch_argument }}
+#SBATCH --job-name={{ job_name | sbatch_argument }}
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --gres=gpu:{{ gpus_per_node }}
 #SBATCH --exclusive
 {% if partition -%}
-#SBATCH --partition={{ partition }}
+#SBATCH --partition={{ partition | sbatch_argument }}
 {% endif -%}
 {% if constraint -%}
-#SBATCH --constraint={{ constraint }}
+#SBATCH --constraint={{ constraint | sbatch_argument }}
 {% endif -%}
 {% if qos -%}
-#SBATCH --qos={{ qos }}
+#SBATCH --qos={{ qos | sbatch_argument }}
 {% endif -%}
 {%- if account %}
-#SBATCH --account={{ account }}
+#SBATCH --account={{ account | sbatch_argument }}
 {%- endif %}
 {%- if time %}
-#SBATCH --time={{ time }}
+#SBATCH --time={{ time | sbatch_argument }}
 {%- endif %}
 {%- if nodelist %}
-#SBATCH --nodelist={{ nodelist }}
+#SBATCH --nodelist={{ nodelist | sbatch_argument }}
 {%- endif %}
 {%- if exclude %}
-#SBATCH --exclude={{ exclude }}
+#SBATCH --exclude={{ exclude | sbatch_argument }}
 {%- endif %}
-#SBATCH --output={{ output_dir }}/job_%j.log
-#SBATCH --error={{ output_dir }}/job_%j.log
+#SBATCH --output={{ (output_dir | string | replace("%", "%%") ~ "/job_%j.log") | sbatch_argument }}
+#SBATCH --error={{ (output_dir | string | replace("%", "%%") ~ "/job_%j.log") | sbatch_argument }}
 
 # Exit immediately if any setup command or the launcher fails so the SLURM job
 # releases its allocation instead of holding nodes after a crash.
 set -e
 
-export PROJECT_DIR={{ project_dir }}
+export PROJECT_DIR={{ project_dir | shell_quote }}
+export RUN_WORKDIR={{ submit_dir | shell_quote }}
+cd "$RUN_WORKDIR" || exit 1
 
 # Setup environment
-cd $PROJECT_DIR
-[ -f .env ] && source .env
-source .venv/bin/activate
-uv sync --all-extras
+{% include "_activate.sh.j2" %}
 
 {% if pre_run_command %}
 # Pre-run command
+cd "$PROJECT_DIR" || exit 1
 {{ pre_run_command }}
+cd "$RUN_WORKDIR" || exit 1
 {% endif %}
-uv run rl @ {{ config_path }}
+uv run --project "$PROJECT_DIR" rl @ {{ config_path | shell_quote }}

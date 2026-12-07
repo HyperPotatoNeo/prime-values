@@ -7,8 +7,12 @@ from collections import deque
 from collections.abc import Callable, Sequence
 
 from prime_rl.trainer.batch import prepare_batch
+from prime_rl.trainer.binary_batch import BinaryPrefixBudget
+from prime_rl.trainer.packed_prefix import JudgePrefixBudget
 from prime_rl.trainer.runs import get_multi_run_manager
 from prime_rl.transport import (
+    FileSystemMicroBatchSender,
+    FileSystemTrainingBatchReceiver,
     MicroBatch,
     MicroBatchSender,
     TrainingSample,
@@ -16,8 +20,9 @@ from prime_rl.transport import (
     setup_micro_batch_sender,
     setup_training_batch_receiver,
 )
+from prime_rl.transport.types import PackedAuditIdentity
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.pathing import get_rollout_dir
+from prime_rl.utils.pathing import get_rollout_dir, guard_unmanaged_paths
 
 TIMEOUT_SECONDS = 0.1
 WATCHDOG_TIMEOUT_SECONDS = 1800  # 30 minutes
@@ -32,6 +37,11 @@ class BasePacker(ABC):
         config: TransportConfig,
         bin_cost: Callable[[Sequence[int]], int],
         start_step: int = 0,
+        *,
+        pack_sequences: bool = True,
+        pack_max_tokens: int | None = None,
+        binary_budget: BinaryPrefixBudget | None = None,
+        judge_budget: JudgePrefixBudget | None = None,
     ):
         self.logger = get_logger()
         self.multi_run_manager = get_multi_run_manager()
@@ -39,8 +49,17 @@ class BasePacker(ABC):
         self.seq_len = seq_len
         self.pad_to_multiple_of = pad_to_multiple_of
         self.bin_cost = bin_cost
+        self.pack_sequences = pack_sequences
+        self.pack_max_tokens = pack_max_tokens
+        self.binary_budget = binary_budget
+        self.judge_budget = judge_budget
         self.receiver = setup_training_batch_receiver(config)
-        shutil.rmtree(get_rollout_dir(self.multi_run_manager.output_dir), ignore_errors=True)
+        self.elastic_lifecycle = self.multi_run_manager.elastic_lifecycle
+        if self.elastic_lifecycle is None:
+            packed = get_rollout_dir(self.multi_run_manager.output_dir)
+            if packed.exists():
+                guard_unmanaged_paths(packed, recursive=True)
+                shutil.rmtree(packed)
         self.sender: MicroBatchSender = setup_micro_batch_sender(
             self.multi_run_manager.output_dir, dp_world_size, start_step, config
         )
@@ -69,6 +88,28 @@ class BasePacker(ABC):
                 self.logger.error(f"Packer heartbeat stale for {stale:.0f}s, killing process to trigger restart")
                 os._exit(1)
 
+    def _pack_run(
+        self, samples: list[TrainingSample], *, adapter_idx: int, run_id: str, step: int
+    ) -> list[list[MicroBatch]]:
+        grid = prepare_batch(
+            rollouts=samples,
+            seq_len=self.seq_len,
+            pad_to_multiple_of=self.pad_to_multiple_of,
+            num_train_workers=self.dp_world_size,
+            idxs=[adapter_idx] * len(samples),
+            num_loras=self.multi_run_manager.max_runs,
+            bin_cost=self.bin_cost,
+            pack_sequences=self.pack_sequences,
+            pack_max_tokens=self.pack_max_tokens,
+            binary_budget=self.binary_budget,
+            judge_budget=self.judge_budget,
+        )
+        for worker_batches in grid:
+            for micro_batch in worker_batches:
+                micro_batch.run_id = run_id
+                micro_batch.run_step = step
+        return grid
+
     @abstractmethod
     def pack(self) -> None:
         """Pack samples for the next step."""
@@ -84,41 +125,79 @@ class SinglePacker(BasePacker):
         config: TransportConfig,
         bin_cost: Callable[[Sequence[int]], int],
         start_step: int = 0,
+        *,
+        pack_sequences: bool = True,
+        pack_max_tokens: int | None = None,
+        binary_budget: BinaryPrefixBudget | None = None,
+        judge_budget: JudgePrefixBudget | None = None,
     ):
-        super().__init__(dp_world_size, seq_len, pad_to_multiple_of, config, bin_cost, start_step)
+        super().__init__(
+            dp_world_size,
+            seq_len,
+            pad_to_multiple_of,
+            config,
+            bin_cost,
+            start_step,
+            pack_sequences=pack_sequences,
+            pack_max_tokens=pack_max_tokens,
+            binary_budget=binary_budget,
+            judge_budget=judge_budget,
+        )
         assert self.multi_run_manager.max_runs == 1, "SinglePacker only supports one run"
+        # Rank files may re-emit the received per-token encodings instead of re-encoding Python lists.
+        # Each such view keeps its whole batch alive, which is bounded here because pack() writes every
+        # batch out before receiving the next (MultiPacker buffers samples across steps). Requiring the
+        # exact SinglePacker, receiver and sender types leaves packer subclasses (which may override
+        # pack()), transport subclasses, custom transports and ZMQ on ordinary lists.
+        native_filesystem = type(self) is SinglePacker and (type(self.receiver), type(self.sender)) == (
+            FileSystemTrainingBatchReceiver,
+            FileSystemMicroBatchSender,
+        )
+        if native_filesystem:
+            self.receiver.keep_token_streams()
+        self._skip_ready_wait = native_filesystem and self.elastic_lifecycle is None
 
-    def pack(self):
+    def pack(self, *, wait=True):
         # Wait for batch to be available
         batches = []
-        while len(batches) == 0:
+        while not batches:
             self._heartbeat()
+            if self.elastic_lifecycle is not None and self.elastic_lifecycle.stop_requested():
+                return False
             self.multi_run_manager.discover_runs()
             batches = self.receiver.receive()
-            time.sleep(0.2)
+            if not batches and not wait:
+                return None
+            # Fixed rank files persist after publication. Preserve the existing wait
+            # for elastic STOP decisions and for ZMQ ranks still connecting their data socket.
+            if not batches or not self._skip_ready_wait:
+                time.sleep(0.2)
 
         assert len(batches) == 1, "SinglePacker only supports one batch per step"
         batch = batches[0]
+        if self.elastic_lifecycle is not None:
+            expected = self.multi_run_manager.progress[0].step
+            if batch.step != expected:
+                raise ValueError(f"Canonical batch step {batch.step} differs from next cursor {expected}")
+            self.prepared_identity = self.elastic_lifecycle.batch_identity(
+                expected, getattr(self.receiver, "verified_intent", None)
+            )
 
         self.multi_run_manager.ready_to_update[0] = True
         self.multi_run_manager.progress[0].step += 1
-        micro_batch_grid = prepare_batch(
-            rollouts=batch.examples,
-            seq_len=self.seq_len,
-            pad_to_multiple_of=self.pad_to_multiple_of,
-            num_train_workers=self.dp_world_size,
-            idxs=[0] * len(batch.examples),
-            num_loras=self.multi_run_manager.max_runs,
-            bin_cost=self.bin_cost,
-        )
         # The receiver always stamps run_idx from used_idxs (a key of idx_2_id).
         run_id = self.multi_run_manager.idx_2_id[batch.run_idx]
-        for worker_batches in micro_batch_grid:
-            for micro_batch in worker_batches:
-                micro_batch.run_id = run_id
-                micro_batch.run_step = batch.step
-
-        self.sender.send(micro_batch_grid)
+        grid = self._pack_run(batch.examples, adapter_idx=0, run_id=run_id, step=batch.step)
+        if batch.audit_source is not None or batch.audit_shipment is not None:
+            if not batch.audit_source or not batch.audit_shipment:
+                raise ValueError("Incomplete rollout credit shipment identity")
+            identity = PackedAuditIdentity(batch.audit_source, batch.audit_shipment)
+            for worker_batches in grid:
+                for micro_batch in worker_batches:
+                    micro_batch.audit_identity = identity
+        self.sender.send(grid)
+        if self.elastic_lifecycle is not None:
+            return True
 
 
 class MultiPacker(BasePacker):
@@ -130,8 +209,24 @@ class MultiPacker(BasePacker):
         config: TransportConfig,
         bin_cost: Callable[[Sequence[int]], int],
         start_step: int = 0,
+        *,
+        pack_sequences: bool = True,
+        pack_max_tokens: int | None = None,
+        binary_budget: BinaryPrefixBudget | None = None,
+        judge_budget: JudgePrefixBudget | None = None,
     ):
-        super().__init__(dp_world_size, seq_len, pad_to_multiple_of, config, bin_cost, start_step)
+        super().__init__(
+            dp_world_size,
+            seq_len,
+            pad_to_multiple_of,
+            config,
+            bin_cost,
+            start_step,
+            pack_sequences=pack_sequences,
+            pack_max_tokens=pack_max_tokens,
+            binary_budget=binary_budget,
+            judge_budget=judge_budget,
+        )
         # Per-run buffer: stores (TrainingSample, step) tuples
         self.buffers: list[deque[tuple[TrainingSample, int]]] = [
             deque() for _ in range(self.multi_run_manager.max_runs)
@@ -319,23 +414,13 @@ class MultiPacker(BasePacker):
         # Pack each run separately to ensure no mixing of runs in microbatches
         all_micro_batches: list[list[MicroBatch]] = [[] for _ in range(self.dp_world_size)]
         for run_idx in sorted(samples_by_run.keys()):
-            run_samples = samples_by_run[run_idx]
-            run_micro_batch_grid = prepare_batch(
-                rollouts=run_samples,
-                seq_len=self.seq_len,
-                pad_to_multiple_of=self.pad_to_multiple_of,
-                num_train_workers=self.dp_world_size,
-                idxs=[run_idx] * len(run_samples),
-                num_loras=self.multi_run_manager.max_runs,
-                bin_cost=self.bin_cost,
+            run_micro_batch_grid = self._pack_run(
+                samples_by_run[run_idx],
+                adapter_idx=run_idx,
+                run_id=self.multi_run_manager.idx_2_id[run_idx],
+                step=steps_by_run[run_idx],
             )
-            run_id = self.multi_run_manager.idx_2_id[run_idx]
-            run_step = steps_by_run[run_idx]
-            # Merge into combined grid
             for worker_idx, worker_batches in enumerate(run_micro_batch_grid):
-                for micro_batch in worker_batches:
-                    micro_batch.run_id = run_id
-                    micro_batch.run_step = run_step
                 all_micro_batches[worker_idx].extend(worker_batches)
 
         self.sender.send(all_micro_batches)
@@ -348,9 +433,23 @@ def setup_packer(
     transport_config: TransportConfig,
     bin_cost: Callable[[Sequence[int]], int],
     start_step: int = 0,
+    *,
+    pack_sequences: bool = True,
+    pack_max_tokens: int | None = None,
+    binary_budget: BinaryPrefixBudget | None = None,
+    judge_budget: JudgePrefixBudget | None = None,
 ) -> BasePacker:
     multi_run_manager = get_multi_run_manager()
-    if multi_run_manager.max_runs == 1:
-        return SinglePacker(dp_world_size, seq_len, pad_to_multiple_of, transport_config, bin_cost, start_step)
-    else:
-        return MultiPacker(dp_world_size, seq_len, pad_to_multiple_of, transport_config, bin_cost, start_step)
+    packer = SinglePacker if multi_run_manager.max_runs == 1 else MultiPacker
+    return packer(
+        dp_world_size,
+        seq_len,
+        pad_to_multiple_of,
+        transport_config,
+        bin_cost,
+        start_step,
+        pack_sequences=pack_sequences,
+        pack_max_tokens=pack_max_tokens,
+        binary_budget=binary_budget,
+        judge_budget=judge_budget,
+    )

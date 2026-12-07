@@ -30,7 +30,11 @@ from prime_rl.trainer.models.nemotron_h.converting_nemotron_h import (
     convert_prime_layer_to_hf,
     convert_prime_to_hf,
 )
-from prime_rl.utils.sequence import get_cu_seqlens_from_position_ids
+from prime_rl.utils.sequence import (
+    get_cu_seqlens_from_position_ids,
+    prepare_decoder_varlen_offsets,
+    validate_batched_varlen_mask,
+)
 
 logger = logging.get_logger(__name__)
 
@@ -228,6 +232,8 @@ class NemotronHMambaLayer(GradientCheckpointingLayer):
         residual = hidden_states
         hidden_states = self.norm(hidden_states)
 
+        if cu_seqlens is not None and hidden_states.shape[0] != 1:
+            raise ValueError("Nemotron-H varlen Mamba requires a single packed batch row")
         if self.cp_enabled:
             # TODO: This path doesnt support cu_seqlens so packing makes it wrong
             hidden_states = mamba_cp_forward(
@@ -337,6 +343,13 @@ class NemotronHPreTrainedModel(PreTrainedModelPrimeRL):
     _supports_flash_attn = True
     _supports_sdpa = True
     _can_compile_fullgraph = False
+
+    @classmethod
+    def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
+        # Upstream NemotronH rule under this fork's names, served as `backbone.layers.N.mixer.{A_log,D}` and
+        # `mixer.gate.e_score_correction_bias`. It follows the serving runtime, not the source header:
+        # Super-120B-BF16 ships A_log and D in BF16, the router bias in F32.
+        return name.endswith(("mamba.A_log", "mamba.D", "mlp.router.e_score_correction_bias"))
 
     def _init_weights(self, module):
         std = self.config.initializer_range
@@ -516,8 +529,8 @@ class NemotronHModel(NemotronHPreTrainedModel):
 
         # Compute cu_seqlens and max_seqlen for flash attention
         if self.config._attn_implementation in ("flash_attention_2", "flash_attention_3", "fa4"):
-            cu_seqlens, max_seqlen = get_cu_seqlens_from_position_ids(position_ids)
-            torch._dynamo.mark_dynamic(cu_seqlens, 0)
+            cu_seqlens, max_seqlen = get_cu_seqlens_from_position_ids(position_ids, inputs_embeds.shape[:2])
+            cu_seqlens = prepare_decoder_varlen_offsets(cu_seqlens, inputs_embeds.shape[0])
         else:
             max_seqlen = None
             cu_seqlens = None
@@ -565,6 +578,11 @@ class NemotronHForCausalLM(NemotronHPreTrainedModel, GenerationMixin):
         routed_experts: Optional[torch.LongTensor] = None,
         **kwargs,
     ) -> PrimeLmOutput:
+        validate_batched_varlen_mask(
+            kwargs.get("attention_mask"),
+            input_ids if input_ids is not None else inputs_embeds,
+            self.config._attn_implementation,
+        )
         if position_ids is None:
             if inputs_embeds is not None:
                 position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)

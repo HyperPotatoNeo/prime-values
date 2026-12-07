@@ -1,4 +1,7 @@
 import os
+import time
+from contextlib import contextmanager
+from uuid import uuid4
 
 
 class World:
@@ -42,3 +45,31 @@ def get_world() -> World:
 def reset_world():
     global _WORLD
     _WORLD = None
+
+
+@contextmanager
+def wait_for_rank_zero_io(name: str, *, enabled: bool, poll_interval: float = 1.0):
+    """Let rank zero finish startup I/O before peers proceed, outside timed training collectives."""
+    if not enabled:
+        yield
+        return
+    import torch.distributed as dist
+
+    master = dist.get_rank() == 0
+    # Torchrun can reuse the store across restarts. A previous result must never release these peers.
+    key = [f"{name}/{uuid4().hex}" if master else None]
+    dist.broadcast_object_list(key, src=0)
+    store = dist.distributed_c10d._get_default_store()
+    if master:
+        try:
+            yield
+        except Exception as error:
+            store.set(key[0], f"{type(error).__name__}: {error}".encode())
+            raise
+        store.set(key[0], b"")
+    else:
+        while not store.check(key):
+            time.sleep(poll_interval)
+        if error := store.get(key[0]):
+            raise RuntimeError(f"{name} failed on rank zero: {error.decode()}")
+        yield

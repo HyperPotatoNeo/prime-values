@@ -3,9 +3,21 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from prime_rl.trainer.batch import pad_micro_batch, prepare_batch, prepare_sample
-from prime_rl.trainer.utils import build_bin_cost
+from prime_rl.trainer.batch import _distribute_group, pad_micro_batch, prepare_batch, prepare_sample
+from prime_rl.trainer.utils import _refine_by_swapping, balanced_partition, build_bin_cost
 from prime_rl.transport.types import EncodedTensor, MicroBatch, RoutedExperts, TrainingSample
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [
+        [-2, -2, -2, 0, -2, 2, 0, 0],  # Improve the minimum while a tied maximum remains.
+        [-2, 0, -2, -2, -2, -2, 0, 2],  # Improve the maximum while a tied minimum remains.
+    ],
+)
+def test_swap_refinement_keeps_first_best_swap_with_tied_extremes(weights):
+    partitions = [[0, 1], [2, 3], [4, 5], [6, 7]]
+    assert _refine_by_swapping(weights, partitions) == [[6, 1], [2, 3], [4, 5], [0, 7]]
 
 
 def _routed_experts(data, dtype=np.uint8):
@@ -93,12 +105,16 @@ def test_training_sample_requires_env_name():
 
 
 @pytest.mark.parametrize(
-    ("rollout_count", "num_train_workers", "expected_batches_per_worker"), [(4, 2, 2), (5, 2, 3), (7, 1, 7), (11, 4, 3)]
+    ("rollout_count", "num_train_workers", "expected_batches_per_worker"),
+    [(4, 2, 2), (5, 2, 3), (7, 1, 7), (11, 4, 3), (2, 8, 1)],
 )
 def test_prepare_batch_balances_micro_batches_across_workers(
     make_training_example, rollout_count, num_train_workers, expected_batches_per_worker
 ):
-    examples = [make_training_example() for i in range(rollout_count)]
+    examples = [make_training_example(ce_weights=[0, 0.5, 0, 0]) for _ in range(rollout_count)]
+    for example in examples:
+        example.ref_kl_weights = [0, 0, 0, 1.25]
+        example.ref_logprobs = [-0.5] * 4
 
     batches_per_gpu = prepare_batch(
         rollouts=examples,
@@ -123,11 +139,14 @@ def test_prepare_batch_balances_micro_batches_across_workers(
     # Verify real rollouts have expected non-zero advantages and loss mask
     # (the advantage stream is 0.0 on prompt positions, the scalar on completion)
     for batch in real_batches:
+        assert batch.ce_weights == [0, 0.5, 0, 0]
+        assert batch.ref_kl_weights == [0, 0, 0, 1.25]
         assert sum(1 for advantage in batch.advantages if advantage != 0.0) == 2
         assert sum(1 for loss_mask in batch.loss_mask if loss_mask) == 2
 
     # Verify padded batches have zero advantages and loss mask
     for batch in dummy_batches:
+        assert not any(batch.ce_weights or []) and not any(batch.ref_kl_weights or [])
         assert sum(1 for advantage in batch.advantages if advantage != 0.0) == 0
         assert sum(1 for loss_mask in batch.loss_mask if loss_mask) == 0
 
@@ -178,6 +197,47 @@ def test_pad_micro_batch_preserves_explicit_sequence_lengths():
     assert padded.sequence_lengths == [4, 2]
     assert sum(padded.sequence_lengths) == len(padded.input_ids)
     assert padded.loss_mask[-2:] == [False, False]
+
+
+@pytest.mark.parametrize("pack_sequences", [True, False])
+def test_prepare_batch_positions_and_input_list_ownership(pack_sequences):
+    short, long = make_sized_training_example(3), make_sized_training_example(6)
+    for example in (short, long):
+        example.ce_weights = [0.5] * len(example.token_ids)
+    input_lists = [
+        getattr(example, name)
+        for example in (short, long)
+        for name in ("token_ids", "mask", "logprobs", "temperatures", "advantages", "ce_weights")
+    ]
+
+    # prepare_sample copies the advantage and component weight lists.
+    standalone = prepare_sample(long, seq_len=8)
+    assert standalone.position_ids == list(range(6))
+    assert standalone.advantages == long.advantages and standalone.advantages is not long.advantages
+    assert standalone.ce_weights == long.ce_weights and standalone.ce_weights is not long.ce_weights
+
+    # The long sample truncates to 4; padding each output must not leak into the other.
+    batches = _flatten_batches(
+        prepare_batch(
+            [short, long],
+            seq_len=4,
+            num_train_workers=1,
+            idxs=[0, 0],
+            num_loras=1,
+            bin_cost=build_bin_cost(None),
+            pad_to_multiple_of=8,
+            pack_sequences=pack_sequences,
+        )
+    )
+    by_length = {batch.sequence_lengths[0]: batch for batch in batches}
+    assert by_length[3].position_ids == [0, 1, 2, 0, 1, 2, 3, 4]
+    assert by_length[4].position_ids == [0, 1, 2, 3, 0, 1, 2, 3]
+
+    # Packed outputs own every per-token list.
+    for batch in batches:
+        for name in ("input_ids", "loss_mask", "inference_logprobs", "temperatures", "advantages", "ce_weights"):
+            assert all(getattr(batch, name) is not values for values in input_lists), name
+    assert short.ce_weights == [0.5] * 3 and long.advantages == [0.0] * 5 + [1.0]
 
 
 def test_split_to_align_avoids_dummy_micro_batches():
@@ -245,6 +305,55 @@ def test_flop_aware_split_to_align_splits_heaviest_flop_bin():
     assert len(real_batches) == 4
     assert sorted(length for batch in real_batches for length in batch.sequence_lengths) == [8, 8, 8, 9, 9, 18, 20]
     assert sum(len(batch.sequence_lengths) > 1 for batch in real_batches) == 3
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_distribute_group_aligns_work_without_reassigning_ranks(workers):
+    lengths = [3, 17, 8, 12, 5, 20, 9, 1]
+    group = [prepare_sample(make_sized_training_example(n), seq_len=n) for n in lengths]
+    ranks = _distribute_group(group, workers, sum)
+
+    for rank, partition in zip(ranks, balanced_partition(lengths, workers), strict=True):
+        expected = [lengths[i] for i in partition]
+        if workers > 1:
+            expected.sort(reverse=True)
+        assert [len(batch.input_ids) for batch in rank] == expected
+
+
+@pytest.mark.parametrize("workers", [2, 4])
+@pytest.mark.parametrize(
+    ("implementation", "requires_single_sequence", "pack"),
+    [
+        ("sdpa", False, False),
+        ("flash_attention_2", True, False),
+        ("flash_attention_2", False, True),
+        ("flash_attention_4", False, True),
+    ],
+)
+def test_packing_preserves_causal_example_boundaries(workers, implementation, requires_single_sequence, pack):
+    from prime_rl.utils.sequence import model_supports_sequence_packing
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(_attn_implementation=implementation), requires_single_sequence=requires_single_sequence
+    )
+    batches = _flatten_batches(
+        prepare_batch(
+            [make_sized_training_example(4, name) for name in ("a", "b", "c", "d")],
+            seq_len=8,
+            num_train_workers=workers,
+            idxs=[0] * 4,
+            num_loras=1,
+            bin_cost=build_bin_cost(None),
+            pack_sequences=model_supports_sequence_packing(model),
+        )
+    )
+    assert sorted(name for batch in batches for name, active in zip(batch.env_names, batch.loss_mask) if active) == [
+        "a",
+        "b",
+        "c",
+        "d",
+    ]
+    assert [len(batch.sequence_lengths) for batch in batches] == ([2, 2] if pack and workers == 2 else [1] * 4)
 
 
 def test_prepare_batch_packs_different_temperatures(make_training_example):
@@ -458,3 +567,48 @@ def test_prepare_sample_none_routed_experts():
 
     micro_batch = prepare_sample(sample, seq_len=8)
     assert micro_batch.routed_experts is None
+
+
+def test_qwen35_delta_boundaries_depend_on_mixer_implementation_and_sharding():
+    from prime_rl.utils.sequence import qwen35_delta_requires_single_sequence
+
+    dense = {"model_type": "qwen3_5_text", "layer_types": ["linear_attention", "full_attention"]}
+    moe = {"model_type": "qwen3_5_moe", "text_config": {"linear_conv_kernel_dim": 4}}
+    for config, impl in [(dense, "auto"), (dense, "hf"), (moe, "custom"), (moe, "auto")]:
+        assert not qwen35_delta_requires_single_sequence(config, impl=impl, cp=2, cp_style="ulysses")
+        with pytest.raises(ValueError, match="cp_style='ulysses'"):
+            qwen35_delta_requires_single_sequence(config, impl=impl, cp=2)
+    with pytest.raises(ValueError, match="model.impl='custom'"):
+        qwen35_delta_requires_single_sequence(moe, impl="hf", cp=2, cp_style="ulysses")
+    assert not qwen35_delta_requires_single_sequence(dense, impl="hf", cp=1)
+    assert not qwen35_delta_requires_single_sequence(moe, impl="auto", cp=1)
+    assert qwen35_delta_requires_single_sequence(moe, impl="hf", cp=1)
+    assert not qwen35_delta_requires_single_sequence({**dense, "layer_types": ["full_attention"]}, impl="hf", cp=2)
+
+
+def test_single_run_padding_keeps_the_adapter_on_the_last_context_shard():
+    # Last CP rank gets two real tokens and four pads from the long sample.
+    # A grouped MoE chooses the adapter with the largest local token count.
+    batches = prepare_batch(
+        rollouts=[make_sized_training_example(44), make_sized_training_example(4)],
+        seq_len=48,
+        num_train_workers=1,
+        idxs=[1, 1],
+        num_loras=3,
+        bin_cost=build_bin_cost(None),
+        pad_to_multiple_of=8,
+        pack_sequences=False,
+    )
+    by_length = {batch.sequence_lengths[0]: batch for batch in batches[0]}
+    assert by_length[44].lora_num_tokens == [0, 48, 0]
+    assert by_length[4].lora_num_tokens == [0, 8, 0]
+
+
+def test_pack_cap_preserves_per_example_truncation_and_loss_tokens():
+    # 12 truncates to 8 and loses its final label. Cap 18 with CP=4 permits 16 padded tokens.
+    examples = [make_sized_training_example(n) for n in (12, 8, 6, 3, 2)]
+    batches = prepare_batch(examples, 8, 1, [0] * len(examples), 1, sum, pad_to_multiple_of=4, pack_max_tokens=18)[0]
+
+    assert sorted(batch.sequence_lengths for batch in batches) == [[6, 3, 2, 1], [8, 8]]
+    assert sorted(len(batch.input_ids) for batch in batches) == [12, 16]
+    assert sum(sum(batch.loss_mask) for batch in batches) == 4

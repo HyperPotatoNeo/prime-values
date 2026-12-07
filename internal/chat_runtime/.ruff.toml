@@ -1,0 +1,9 @@
+# Keep only the exact upstream bundle unchanged, including explicit hook paths.
+# Maintained preparation/configuration code and tests remain formatted.
+extend = "../../pyproject.toml"
+force-exclude = true
+extend-exclude = ["chat.py"]
+
+# Formatter hooks pass filenames explicitly from the repository root.
+[format]
+exclude = ["chat.py"]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import socket
 import threading
 import time
 from collections import deque
@@ -300,6 +301,10 @@ class ValueHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, address: tuple[str, int], service: ValueRequestService):
         self.service = service
+        # socketserver's backlog of 5 lets the kernel drop part of a burst that the configured
+        # concurrency and admission caps permit. listen() takes a C int; the kernel clamps further.
+        burst = max(socket.SOMAXCONN, service.config.max_concurrency, service.config.max_pending_requests)
+        self.request_queue_size = min(burst, 2**31 - 1)
         super().__init__(address, ValueRequestHandler)
 
     def server_close(self) -> None:

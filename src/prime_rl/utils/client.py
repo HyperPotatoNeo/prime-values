@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
-from collections.abc import Mapping
+import posixpath
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from functools import lru_cache
 from itertools import cycle
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -10,11 +14,13 @@ from typing import Protocol, runtime_checkable
 import httpx
 import verifiers.v1 as vf
 from httpx import AsyncClient
-from openai import AsyncOpenAI, NotFoundError
+from openai import AsyncOpenAI, InternalServerError
+from pydantic import BaseModel, FiniteFloat, StrictInt
 from renderers import RendererConfig
 from tenacity import AsyncRetrying, retry, retry_if_exception, stop_after_attempt, stop_after_delay, wait_exponential
-from verifiers.v1.clients.config import EvalClientConfig, TrainClientConfig
+from verifiers.v1.configs.client import EvalClientConfig, TrainClientConfig
 
+from prime_rl.configs.inference_backend import serving_addresses, serving_hosts
 from prime_rl.configs.shared import ClientConfig
 from prime_rl.utils.logger import get_logger
 
@@ -29,6 +35,112 @@ def client_identity(client: vf.ClientConfig) -> ClientIdentity:
     return (client.base_url, client.headers.get("X-data-parallel-rank"))
 
 
+@lru_cache(maxsize=512)
+def serving_route_identities(url: str):
+    # HTTPX's path is decoded once, as in ASGI. Encoded '?' and '#' stay
+    # inside that path. Query parameters do not establish a separate model.
+    parsed = httpx.URL(url)
+    paths = {parsed.path}
+    if any(segment in (".", "..") for segment in parsed.path.split("/")):
+        # ASGI can receive decoded dot segments verbatim. An upstream router
+        # can also normalize them, so either destination can overlap the policy.
+        paths.add(posixpath.normpath(parsed.path))
+    roots = {path.rstrip("/").removesuffix("/v1") for path in paths}
+    return frozenset((parsed.scheme, host, parsed.port, root) for host in serving_hosts(parsed.host) for root in roots)
+
+
+class FrozenRouteError(ValueError):
+    """A configured frozen request cannot be distinguished from the mutable policy."""
+
+
+@lru_cache(maxsize=512)
+def _uses_local_wildcard(url: str, ports: frozenset[int]) -> bool:
+    return any(host == "127.0.0.1" and port in ports for host, port in serving_addresses(url, ports))
+
+
+class FrozenRouteChanged(RuntimeError):
+    """A policy claim during this request invalidated its response."""
+
+
+class FrozenRouteClaims:
+    """Only outstanding same-model requests have entries, shared across frozen pools."""
+
+    def __init__(self):
+        self.watchers = {}
+
+    @contextmanager
+    def watch(self, url: str):
+        claimed = asyncio.Event()
+        routes = serving_route_identities(url)
+        for route in routes:
+            self.watchers.setdefault(route, set()).add(claimed)
+        try:
+            yield claimed.is_set
+        finally:
+            for route in routes:
+                watchers = self.watchers[route]
+                watchers.remove(claimed)
+                if not watchers:
+                    del self.watchers[route]
+
+    def claim(self, url: str) -> None:
+        if self.watchers:
+            for route in serving_route_identities(url):
+                for watcher in self.watchers.get(route, ()):
+                    watcher.set()
+
+
+class FrozenRouteGuard:
+    def __init__(self, model: str, policy_pool: InferencePool):
+        self.model = model
+        self.policy_pool = policy_pool
+        self.local_ports = frozenset(getattr(policy_pool, "local_policy_ipv4_wildcard_ports", ()))
+        self.fixed_endpoints = getattr(policy_pool, "fixed_policy_endpoints", frozenset())
+        self.claims = None
+        if hasattr(policy_pool, "frozen_route_claims"):
+            if policy_pool.frozen_route_claims is None:
+                policy_pool.frozen_route_claims = FrozenRouteClaims()
+            self.claims = policy_pool.frozen_route_claims
+        self.revision = object()
+        self.policy_routes = set()
+
+    def check_urls(self, urls) -> object:
+        pool = self.policy_pool
+        revision = getattr(pool, "serving_route_revision", None)
+        if revision is None or self.revision != revision:
+            clients = getattr(pool, "serving_route_clients", None)
+            if clients is None:
+                clients = (*pool.train_clients, *pool.admin_clients)
+            self.policy_routes = {
+                route for client in clients for route in serving_route_identities(str(client.base_url))
+            }
+            self.revision = revision
+        if any(
+            not self.policy_routes.isdisjoint(serving_route_identities(str(url)))
+            or (self.fixed_endpoints and not self.fixed_endpoints.isdisjoint(serving_addresses(str(url))))
+            or (self.local_ports and _uses_local_wildcard(str(url), self.local_ports))
+            for url in urls
+        ):
+            raise FrozenRouteError(f"frozen model {self.model!r} shares a mutable live policy endpoint")
+
+        return revision
+
+    def check_client(self, client: vf.ClientConfig) -> object:
+        return self.check_urls((client.base_url,))
+
+    @contextmanager
+    def pin(self, client: vf.ClientConfig):
+        """Track this URL throughout a request, including any internal SDK retries."""
+        revision = self.check_client(client)
+        with self.claims.watch(client.base_url) if self.claims is not None else nullcontext() as claimed:
+            yield
+            current = self.check_client(client)  # A currently overlapping endpoint is a configuration error.
+            # Custom pools without claim notifications use their membership revision.
+            changed = claimed() if claimed is not None else current != revision
+            if changed:
+                raise FrozenRouteChanged(f"Policy membership changed during a frozen request to {client.base_url}")
+
+
 @runtime_checkable
 class InferencePool(Protocol):
     """Protocol for inference pools (static or elastic)."""
@@ -37,6 +149,11 @@ class InferencePool(Protocol):
     def model_name(self) -> str:
         """Get current model name for inference requests."""
         ...
+
+    tokenizer_name: str
+    """Stable tokenizer artifact; adapter updates only change the served model name."""
+
+    frozen_route_guard: FrozenRouteGuard | None
 
     @property
     def train_clients(self) -> list[vf.ClientConfig]:
@@ -93,10 +210,20 @@ class PrefillScorer:
         self._clients: dict = {}  # client_identity -> AsyncOpenAI, one per endpoint
         self._rr = 0
 
-    async def score(self, configs: list[vf.ClientConfig], model: str, token_ids: list[int]) -> list[float]:
+    async def score(
+        self,
+        configs: list[vf.ClientConfig],
+        model: str,
+        token_ids: list[int],
+        *,
+        before_request: Callable[[vf.ClientConfig], None] | None = None,
+        route_guard: FrozenRouteGuard | None = None,
+    ) -> list[float]:
         if not configs:
             raise RuntimeError("no inference endpoints available to prefill-score")
         cfg = configs[self._rr % len(configs)]
+        if before_request is not None:
+            before_request(cfg)
         self._rr += 1
         key = client_identity(cfg)
         openai = self._clients.get(key)
@@ -109,7 +236,8 @@ class PrefillScorer:
                 api_key=os.environ.get(cfg.api_key_var) or "EMPTY",
                 default_headers=cfg.headers or None,
             )
-        return await prefill_logprobs(openai, model, token_ids)
+        pin_route = (lambda: route_guard.pin(cfg)) if route_guard is not None else None
+        return await prefill_logprobs(openai, model, token_ids, pin_route=pin_route)
 
     async def aclose(self) -> None:
         await asyncio.gather(*(c.close() for c in self._clients.values()))
@@ -117,6 +245,9 @@ class PrefillScorer:
 
 class StaticInferencePool:
     """Static inference pool with fixed client list."""
+
+    serving_route_revision = 0
+    frozen_route_guard: FrozenRouteGuard | None = None
 
     def __init__(
         self,
@@ -126,8 +257,10 @@ class StaticInferencePool:
         eval_client_type: str = "openai_chat_completions",
         renderer_config: RendererConfig | None = None,
         pool_size: int | None = None,
+        tokenizer_name: str | None = None,
     ):
-        renderer_model_name = model_name if train_client_type == "renderer" else None
+        self.tokenizer_name = tokenizer_name or model_name
+        renderer_model_name = self.tokenizer_name if train_client_type == "renderer" else None
         self._train_clients = setup_clients(
             client_config,
             client_type=train_client_type,
@@ -167,10 +300,11 @@ class StaticInferencePool:
         return min(self.train_clients, key=lambda c: load[client_identity(c)])
 
     async def wait_for_ready(self, model_name: str, timeout: int | None = None) -> None:
-        await check_health(
-            self._admin_clients, timeout=timeout if timeout is not None else self._wait_for_ready_timeout
-        )
-        await maybe_check_has_model(self._admin_clients, model_name, skip_model_check=self._skip_model_check)
+        budget = self._wait_for_ready_timeout if timeout is None else timeout
+        deadline = asyncio.get_running_loop().time() + budget
+        await check_health(self._admin_clients, timeout=budget)
+        async with asyncio.timeout_at(deadline):
+            await maybe_check_has_model(self._admin_clients, model_name, skip_model_check=self._skip_model_check)
 
     async def update_weights(self, weight_dir: Path | None, lora_name: str | None = None, step: int = 0) -> None:
         await update_weights(self._admin_clients, weight_dir, lora_name=lora_name, step=step)
@@ -178,7 +312,9 @@ class StaticInferencePool:
     async def score(self, token_ids: list[int]) -> list[float]:
         """Prefill-score ``token_ids`` under this pool's model (one logprob per
         token, 0.0 for the leading token). Delegates to the shared scorer."""
-        return await self._scorer.score(self.train_clients, self.model_name, token_ids)
+        return await self._scorer.score(
+            self.train_clients, self.model_name, token_ids, route_guard=self.frozen_route_guard
+        )
 
     async def stop(self) -> None:
         await self._scorer.aclose()
@@ -191,8 +327,26 @@ async def setup_inference_pool(
     eval_client_type: str = "openai_chat_completions",
     renderer_config: RendererConfig | None = None,
     pool_size: int | None = None,
+    allocation_owned: bool = False,
+    tokenizer_name: str | None = None,
 ) -> InferencePool:
     """Create an inference pool from config (static or elastic)."""
+    if allocation_owned:
+        from prime_rl.utils.elastic_execution.pool import PolicyMembershipPool, execution_context
+
+        context = execution_context()
+        if context is None:
+            raise ValueError("Allocation-owned policy serving requires its supervisor context")
+        return PolicyMembershipPool.from_config(
+            context,
+            client_config,
+            model_name,
+            train_client_type=train_client_type,
+            eval_client_type=eval_client_type,
+            renderer_config=renderer_config,
+            pool_size=pool_size,
+            tokenizer_name=tokenizer_name,
+        )
     if client_config.is_elastic:
         from prime_rl.utils.elastic import ElasticInferencePool
 
@@ -203,6 +357,7 @@ async def setup_inference_pool(
             eval_client_type=eval_client_type,
             renderer_config=renderer_config,
             pool_size=pool_size,
+            tokenizer_name=tokenizer_name,
         )
 
     return StaticInferencePool(
@@ -212,6 +367,7 @@ async def setup_inference_pool(
         eval_client_type=eval_client_type,
         renderer_config=renderer_config,
         pool_size=pool_size,
+        tokenizer_name=tokenizer_name,
     )
 
 
@@ -226,13 +382,17 @@ def setup_clients(
     ``renderer`` → token-in/out (``TrainClientConfig``, with the renderer the env
     server should use forwarded as a serialized config so it doesn't fall back to the
     default renderer); otherwise plain chat-completions (``EvalClientConfig``)."""
+    if pool_size is not None:
+        raise ValueError(
+            "pool_size is obsolete in the native producer: renderers now use an elastic multiplexed pool; "
+            "a fixed pool size cannot be translated to multiplex. Remove pool_size."
+        )
     is_renderer = client_type == "renderer"
     config_cls = TrainClientConfig if is_renderer else EvalClientConfig
     renderer_extra: dict = {}
     if is_renderer:
         renderer_extra = {
             "renderer": renderer_config,
-            "pool_size": pool_size or 1,
             "renderer_model_name": renderer_model_name,
         }
     env_headers = {
@@ -300,30 +460,40 @@ async def check_health(
     admin_clients: list[AsyncClient], interval: int = 1, log_interval: int = 10, timeout: int = 1800
 ) -> None:
     logger = get_logger()
+    loop = asyncio.get_running_loop()
+    started = loop.time()
 
     async def _check_health(admin_client: AsyncClient) -> None:
-        wait_time = 0
+        last_log = started
         logger.debug("Starting pinging /health to check health")
-        while wait_time < timeout:
+        while True:
             try:
-                await admin_client.get("/health")
-                logger.debug(f"Inference pool is ready after {wait_time} seconds")
+                response = await admin_client.get("/health")
+                if response.status_code == 404:
+                    logger.warning("The route /health does not exist. Skipping health check.")
+                    return
+                response.raise_for_status()
+                logger.debug(f"Inference pool is ready after {loop.time() - started:.1f} seconds")
                 return
-            except NotFoundError:
-                logger.warning("The route /health does not exist. Skipping health check.")
-                return
-            except Exception as e:
-                if wait_time % log_interval == 0 and wait_time > 0:
+            except httpx.HTTPError as e:
+                now = loop.time()
+                if now - last_log >= log_interval:
                     logger.warning(
-                        f"Inference server was not reached after {wait_time} seconds (Error: {e}) on {admin_client.base_url}"
+                        f"Inference server is not ready after {now - started:.1f} seconds "
+                        f"(Error: {e}) on {admin_client.base_url}"
                     )
-                await asyncio.sleep(interval)
-                wait_time += interval
-        msg = f"Inference server is not ready after {wait_time} (>{timeout}) seconds. Aborting..."
-        logger.error(msg)
-        raise TimeoutError(msg)
+                    last_log = now
+            await asyncio.sleep(interval)
 
-    await asyncio.gather(*[_check_health(admin_client) for admin_client in admin_clients])
+    try:
+        # Admin clients have no network timeout. Bound requests and retries together,
+        # cancelling every outstanding replica check when the readiness budget expires.
+        async with asyncio.timeout(timeout):
+            await asyncio.gather(*[_check_health(admin_client) for admin_client in admin_clients])
+    except TimeoutError:
+        msg = f"Inference server is not ready after {timeout} seconds. Aborting..."
+        logger.error(msg)
+        raise TimeoutError(msg) from None
 
 
 NCCL_READY_MARKER = "NCCL_READY"
@@ -354,14 +524,16 @@ ADMIN_TIMEOUT_S = 300.0
 UPDATE_WEIGHTS_TIMEOUT_S = 720.0
 
 
-async def _admin_post(client: AsyncClient, path: str, *, timeout_s: float = ADMIN_TIMEOUT_S, **kwargs) -> None:
+async def _admin_post(
+    client: AsyncClient, path: str, *, timeout_s: float = ADMIN_TIMEOUT_S, retry_transient: bool = True, **kwargs
+) -> None:
     """POST an admin op with a bounded per-attempt timeout, retrying transient errors.
 
     The total wall-clock budget across all retries is twice the per-attempt timeout.
     """
     async for attempt in AsyncRetrying(
         retry=retry_if_exception(_is_retryable_admin_error),
-        stop=stop_after_delay(2 * timeout_s) | stop_after_attempt(10),
+        stop=stop_after_delay(2 * timeout_s) | stop_after_attempt(10 if retry_transient else 1),
         wait=wait_exponential(multiplier=1, min=1, max=10),
         reraise=True,
     ):
@@ -395,6 +567,46 @@ async def _resume_engines(admin_clients: list[AsyncClient]) -> None:
     logger.debug("All inference engines resumed")
 
 
+async def _weight_info(client: AsyncClient) -> dict:
+    async for attempt in AsyncRetrying(
+        retry=retry_if_exception(_is_retryable_admin_error),
+        stop=stop_after_attempt(10),
+        wait=wait_exponential(multiplier=1, min=1, max=10),
+        reraise=True,
+    ):
+        with attempt:
+            response = await client.get("/weight_info", timeout=30.0)
+            response.raise_for_status()
+            return response.json()
+
+
+async def _adopt_weights(client: AsyncClient, weight_dir: str | None, step: int) -> None:
+    info = await _weight_info(client)
+    # Only a server that retains the operation across disconnects can safely
+    # accept repeated POSTs. Keep legacy/NCCL transfers single-shot.
+    replay_safe = weight_dir is not None and info.get("idempotent_weight_updates") is True
+    try:
+        await _admin_post(
+            client,
+            "/update_weights",
+            json={"weight_dir": weight_dir, "weight_version": step},
+            timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
+            retry_transient=replay_safe,
+        )
+    except Exception as error:
+        if not _is_retryable_admin_error(error):
+            raise
+        # Even a legacy server may have completed the operation but lost its
+        # HTTP response. Verify rather than repeat an unsafe collective.
+        info = await _weight_info(client)
+        if str(info.get("weight_version")) != str(step):
+            raise
+        get_logger().warning(f"Recovered lost weight-update acknowledgement from {client.base_url} at step {step}")
+    info = await _weight_info(client)
+    if str(info.get("weight_version")) != str(step):
+        raise RuntimeError(f"Weight adoption not confirmed by {client.base_url} at step {step}: {info}")
+
+
 async def update_weights(
     admin_clients: list[AsyncClient],
     weight_dir: Path | None,
@@ -403,13 +615,13 @@ async def update_weights(
 ) -> None:
     """Update weights on static inference servers.
 
-    Pauses all engines first to drain in-flight requests, then performs the
-    weight update, then resumes. This ensures all DP workers are idle and can
-    participate in the collective weight transfer.
+    Pauses generation while retaining in-flight requests, performs the weight
+    update and label publication, then resumes only after every server succeeds.
+    All DP workers must be idle to participate in the collective transfer.
 
-    Note: the prefix cache is intentionally not reset on weight update. The orchestrator
-    salts the prefix cache per weight version (``cache_salt`` in the sampling request, see
-    ``orchestrator/envs.py``), so KV computed under old weights is never reused.
+    New rollout groups use version-specific cache salts. Existing requests retain
+    their context and KV cache across keep-mode updates; a sampled-token version
+    does not imply that all of its cached context was computed by that version.
     """
     logger = get_logger()
 
@@ -421,27 +633,22 @@ async def update_weights(
         # Pause engines so all DP workers drain in-flight work and can join the NCCL broadcast
         await _pause_engines(admin_clients, step=step)
 
-        try:
-            # Create ready marker before servers enter receive path (used by NCCL broadcast)
-            if weight_dir is not None:
-                nccl_ready_file = weight_dir / NCCL_READY_MARKER
-                nccl_ready_file.parent.mkdir(parents=True, exist_ok=True)
-                nccl_ready_file.touch()
-                logger.debug(f"Created NCCL_READY marker at {nccl_ready_file}")
+        # Create ready marker before servers enter receive path (used by NCCL broadcast)
+        if weight_dir is not None:
+            nccl_ready_file = weight_dir / NCCL_READY_MARKER
+            nccl_ready_file.parent.mkdir(parents=True, exist_ok=True)
+            nccl_ready_file.touch()
+            logger.debug(f"Created NCCL_READY marker at {nccl_ready_file}")
 
-            await asyncio.gather(
-                *[
-                    _admin_post(
-                        admin_client,
-                        "/update_weights",
-                        json={"weight_dir": weight_dir_posix},
-                        timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
-                    )
-                    for admin_client in admin_clients
-                ]
-            )
-        finally:
-            await _resume_engines(admin_clients)
+        results = await asyncio.gather(
+            *[_adopt_weights(client, weight_dir_posix, step) for client in admin_clients], return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        # A failed/partial adoption or label publication leaves engines paused.
+        # Resuming with an old label would misrepresent the active weights.
+        await _resume_engines(admin_clients)
 
 
 def _is_retryable_lora_error(exception: BaseException) -> bool:
@@ -519,21 +726,28 @@ async def init_nccl_broadcast(
     timeout: int,
     inference_world_size: int | None = None,
     quantize_in_weight_transfer: bool = False,
+    endpoint_tp: int | None = None,
 ) -> None:
     """Initialize NCCL broadcast on all inference servers.
 
-    Each admin client represents one vLLM server. The function computes
+    Each admin client represents one inference server with the same number of GPUs. The function computes
     per-server rank_offset and gpus_per_server so that every inference GPU
     gets a unique rank in the NCCL broadcast group.
+
+    When a launcher supplies an endpoint TP width, validate the expected membership before contacting a receiver.
     """
     logger = get_logger()
 
+    if not admin_clients:
+        raise ValueError("NCCL publication requires at least one inference admin endpoint")
     if inference_world_size is None:
         inference_world_size = len(admin_clients)
         logger.warning(
             f"inference_world_size not provided, defaulting to {inference_world_size} (one GPU per admin client)"
         )
 
+    if endpoint_tp is not None and inference_world_size != len(admin_clients) * endpoint_tp:
+        raise ValueError("NCCL inference ranks must match the configured endpoint count times tensor-parallel width")
     gpus_per_server = inference_world_size // len(admin_clients)
 
     logger.info(
@@ -541,64 +755,110 @@ async def init_nccl_broadcast(
         f"inference_world_size={inference_world_size}, gpus_per_server={gpus_per_server}"
     )
 
-    async def _init_nccl_broadcast(admin_client: AsyncClient, rank_offset: int) -> None:
-        try:
-            response = await admin_client.post(
-                "/init_broadcaster",
-                json={
-                    "host": host,
-                    "port": port,
-                    "rank_offset": rank_offset,
-                    "inference_world_size": inference_world_size,
-                    "timeout": timeout,
-                    "quantize_in_weight_transfer": quantize_in_weight_transfer,
-                },
-            )
-            response.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code == 404:
+    async def _init_nccl_broadcast(admin_client: AsyncClient, rank_offset: int) -> bool:
+        response = await admin_client.post(
+            "/init_broadcaster",
+            json={
+                "host": host,
+                "port": port,
+                "rank_offset": rank_offset,
+                "inference_world_size": inference_world_size,
+                "timeout": timeout,
+                "quantize_in_weight_transfer": quantize_in_weight_transfer,
+            },
+        )
+        if endpoint_tp is None and not response.is_success:
+            # Optional receiver route, as in the baseline vLLM client: report the status and continue.
+            # Transport failures still raise; launcher-declared (SGLang) endpoints always raise.
+            if response.status_code == 404:
                 logger.warning("The route /init_broadcaster does not exist. Skipping NCCL broadcast initialization.")
-                return
+            else:
+                logger.warning(
+                    f"/init_broadcaster on {admin_client.base_url} returned HTTP {response.status_code}; "
+                    "NCCL broadcast initialization was not acknowledged on this server"
+                )
+            return False
+        response.raise_for_status()
+        return True
 
-    await asyncio.gather(
+    initialized = await asyncio.gather(
         *[
             _init_nccl_broadcast(admin_client, client_num * gpus_per_server)
             for client_num, admin_client in enumerate(admin_clients)
         ]
     )
+    if all(initialized):
+        logger.info(f"NCCL broadcast initialized on {len(admin_clients)} servers")
+    else:
+        logger.warning(f"NCCL broadcast initialized on only {sum(initialized)}/{len(admin_clients)} servers")
 
 
-async def prefill_logprobs(openai: AsyncOpenAI, model: str, token_ids: list[int]) -> list[float]:
-    """Prefill-score ``token_ids`` under ``model`` via ``/inference/v1/generate``
-    + ``prompt_logprobs`` (the prime-rl server-side extension in
-    ``inference/vllm/serving_tokens.py``). Returns one logprob per token (0.0 for
-    the leading token, which has no preceding context)."""
-    from vllm.entrypoints.serve.disagg.protocol import GenerateResponse
+class _TokenScore(BaseModel):
+    logprob: FiniteFloat
 
-    # `/inference/v1/generate` is mounted at server root, not under `/v1`: pass an
-    # absolute URL so the SDK skips the base-url merge. vLLM's `GenerateResponse`
-    # isn't an `openai.BaseModel`, so the SDK parse layer rejects it as `cast_to`;
-    # `cast_to=httpx.Response` lets the SDK still build the request (auth, retries,
-    # timeouts) and hand back the raw response for us to validate.
-    base = str(openai.base_url).rstrip("/").removesuffix("/v1")
-    http_response = await openai.post(
-        f"{base}/inference/v1/generate",
-        cast_to=httpx.Response,
-        body={
-            "model": model,
-            "token_ids": token_ids,
-            "sampling_params": {"max_tokens": 1, "temperature": 1.0, "top_p": 1.0, "prompt_logprobs": 1},
-        },
+
+class _PrefillResponse(BaseModel):
+    """Shared token endpoint fields consumed by both fixed and elastic teacher scoring."""
+
+    prompt_token_ids: list[StrictInt] | None = None
+    prompt_logprobs: list[dict[int, _TokenScore] | None] | None
+
+
+def _policy_score_pending(error: BaseException) -> bool:
+    return (
+        isinstance(error, InternalServerError)
+        and error.status_code == 503
+        and isinstance(error.body, dict)
+        and error.body.get("type") in {"policy_updating", "policy_unavailable"}
     )
-    response = GenerateResponse.model_validate_json(http_response.content)
-    # `prompt_logprobs[i]` is a `{token_id: Logprob}` dict, or `None` for the
-    # leading token (no preceding context). Flatten to `list[float]`.
-    flat: list[float] = []
-    for entry in response.prompt_logprobs or []:
-        if not entry:
-            flat.append(0.0)
-            continue
-        first = next(iter(entry.values()))
-        lp = first.logprob if hasattr(first, "logprob") else first.get("logprob")
-        flat.append(float(lp) if lp is not None else 0.0)
-    return flat
+
+
+async def prefill_logprobs(
+    openai: AsyncOpenAI,
+    model: str,
+    token_ids: list[int],
+    *,
+    pin_route: Callable[[], AbstractContextManager] | None = None,
+) -> list[float]:
+    """Score exact token IDs on the token endpoint. The first token has no preceding context."""
+    # The token endpoint is mounted at server root. Keep the SDK's auth, retries and
+    # timeout handling, and parse just the teacher fields without importing a serving engine.
+    base = str(openai.base_url).rstrip("/").removesuffix("/v1")
+    body = {
+        "model": model,
+        "token_ids": token_ids,
+        "return_token_ids": True,
+        "sampling_params": {"max_tokens": 1, "temperature": 1.0, "top_p": 1.0, "prompt_logprobs": 1},
+    }
+    read_timeout = openai.timeout.read if isinstance(openai.timeout, httpx.Timeout) else openai.timeout
+    budget = read_timeout if read_timeout is not None and math.isfinite(read_timeout) else 600.0
+    # Replay the exact prompt with a fresh route pin after a weight transfer or transient endpoint claim.
+    # After a policy wait is observed, bound all attempts from the original request
+    # start. Ordinary teacher responses retain the SDK's transport and retry budget.
+    deadline = asyncio.get_running_loop().time() + budget
+    async with asyncio.timeout(None) as policy_wait:
+        async for attempt in AsyncRetrying(
+            retry=retry_if_exception(lambda err: isinstance(err, FrozenRouteChanged) or _policy_score_pending(err)),
+            wait=wait_exponential(multiplier=0.25, max=5),
+            before_sleep=lambda _: policy_wait.reschedule(deadline),
+            reraise=True,
+        ):
+            with attempt, pin_route() if pin_route is not None else nullcontext():
+                http_response = await openai.post(f"{base}/inference/v1/generate", cast_to=httpx.Response, body=body)
+    response = _PrefillResponse.model_validate_json(http_response.content)
+    if response.prompt_token_ids is not None and response.prompt_token_ids != token_ids:
+        raise ValueError("Prefill response must score the exact submitted prompt token IDs")
+    prompt_logprobs = response.prompt_logprobs
+    if not prompt_logprobs or len(prompt_logprobs) != len(token_ids):
+        raise ValueError("Prefill response must contain one prompt logprob row per token")
+    if prompt_logprobs[0] is not None:
+        raise ValueError("Prefill response must have a null logprob row for the leading token")
+
+    # Each remaining row can include top-k alternatives alongside the actual prompt token.
+    scores = [0.0]
+    for position, entry in enumerate(prompt_logprobs[1:], start=1):
+        token_id = token_ids[position]
+        if entry is None or token_id not in entry:
+            raise ValueError(f"Prefill response is missing logprob for token {token_id} at position {position}")
+        scores.append(entry[token_id].logprob)
+    return scores

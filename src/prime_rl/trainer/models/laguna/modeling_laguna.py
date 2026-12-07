@@ -27,7 +27,12 @@ from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
 from prime_rl.trainer.models.layers.mlp import MLP, MLPConfig
 from prime_rl.trainer.models.layers.moe import FeedForward, MoE, MoEArgs
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
-from prime_rl.utils.sequence import get_cu_seqlens_from_position_ids
+from prime_rl.utils.sequence import (
+    PackedSequenceMetadata,
+    get_cu_seqlens_from_position_ids,
+    prepare_decoder_varlen_offsets,
+    validate_batched_varlen_mask,
+)
 
 
 class LagunaRotaryEmbedding(nn.Module):
@@ -228,7 +233,9 @@ class LagunaDecoderLayer(GradientCheckpointingLayer):
                 fp8=getattr(config, "fp8", False),
             )
             if config.moe_router_logit_softcapping:
-                raise NotImplementedError("Laguna router logit softcapping is not supported by PrimeRL MoE yet.")
+                raise NotImplementedError(
+                    "Laguna router logit softcapping is not supported by the Proximax MoE implementation."
+                )
             self.mlp = MoE(moe_args, dim=config.hidden_size, hidden_dim=config.moe_intermediate_size)
             self.shared_expert = FeedForward(
                 dim=config.hidden_size,
@@ -345,6 +352,7 @@ class LagunaModel(LagunaPreTrainedModel):
         position_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         routed_experts: torch.LongTensor | None = None,
+        packing_metadata: PackedSequenceMetadata | None = None,
     ) -> MoeModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -354,9 +362,16 @@ class LagunaModel(LagunaPreTrainedModel):
         if position_ids is None:
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
 
+        if packing_metadata is not None:
+            packing_metadata.validate_shape(inputs_embeds.shape[0], inputs_embeds.shape[1], inputs_embeds.device)
+
+        validate_batched_varlen_mask(attention_mask, inputs_embeds, self.config._attn_implementation)
         if self.config._attn_implementation in ("flash_attention_2", "flash_attention_3", "fa4"):
-            cu_seqlens, max_seqlen = get_cu_seqlens_from_position_ids(position_ids)
-            torch._dynamo.mark_dynamic(cu_seqlens, 0)
+            if packing_metadata is None:
+                cu_seqlens, max_seqlen = get_cu_seqlens_from_position_ids(position_ids, inputs_embeds.shape[:2])
+            else:
+                cu_seqlens, max_seqlen = packing_metadata.cu_seqlens, packing_metadata.max_seqlen
+            cu_seqlens = prepare_decoder_varlen_offsets(cu_seqlens, inputs_embeds.shape[0])
             causal_mask_mapping = dict.fromkeys(set(self.config.layer_types), None)
         else:
             cu_seqlens = None
@@ -398,6 +413,8 @@ class LagunaModel(LagunaPreTrainedModel):
 
 
 class LagunaForCausalLM(LagunaPreTrainedModel, GenerationMixin):
+    supports_packed_sequence_metadata = True
+
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
@@ -433,6 +450,7 @@ class LagunaForCausalLM(LagunaPreTrainedModel, GenerationMixin):
         logits_to_keep: Union[int, torch.Tensor] = 0,
         temperature: torch.Tensor | None = None,
         routed_experts: torch.LongTensor | None = None,
+        packing_metadata: PackedSequenceMetadata | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> PrimeLmOutput:
         assert use_cache is None, "use_cache is not supported for custom Laguna"
@@ -440,6 +458,7 @@ class LagunaForCausalLM(LagunaPreTrainedModel, GenerationMixin):
 
         outputs = self.model(
             input_ids=input_ids,
+            packing_metadata=packing_metadata,
             attention_mask=attention_mask,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,

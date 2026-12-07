@@ -1,6 +1,8 @@
 # Scaling
 
-This page covers how to scale `prime-rl` from a single GPU to a 1000-GPU cluster: single-node and multi-node deployments, FSDP / expert parallelism / context parallelism, and throughput benchmarking. See [Training](training.md) for detailed documentation of the trainer configuration and [Inference](inference.md) for the inference configuration.
+Start with the machines you have. On one GPU host, assign devices to each RL role. On a fixed Slurm allocation, set the trainer and serving node counts and preview the rendered job. For a deployment with its own elastic scheduler adapter, follow the [provider guide](elastic-execution.md).
+
+Use the [offline sizing advisor](../internal/pipeline_sizing/README.md) to pick an initial split when it has comparable measurements. The [trainer guide](training.md) and [inference guide](inference.md) cover per-role settings.
 
 ## Table of Contents
 
@@ -26,7 +28,7 @@ This page covers how to scale `prime-rl` from a single GPU to a 1000-GPU cluster
 
 ## Single-Node vs. Multi-Node Deployment
 
-The `rl`, `sft`, and `inference` entrypoints all accept a `[deployment]` block (`type = "single_node"` or `"multi_node"`) that picks how the trainer / orchestrator / inference processes are placed across hardware. **Single-node** runs locally; **multi-node** currently goes through [SLURM](#slurm) — the launcher writes an sbatch script that places inference replicas, the orchestrator, and the trainer with the right rendezvous endpoints, IPs, ports, and shared-filesystem paths wired in.
+Set `[deployment]` in the configuration for the command you will run. A local single-node launch is the fixed default. Adding `[slurm]` submits a fixed job. The stock multi-node templates use Slurm to place the processes and configure their rendezvous addresses and shared paths.
 
 ### Single-Node
 
@@ -35,45 +37,33 @@ The `rl`, `sft`, and `inference` entrypoints all accept a `[deployment]` block (
 `rl` defaults to 1 trainer GPU and 1 inference GPU. To give inference 6 GPUs with data parallelism and the trainer the remaining 2 on an 8-GPU node:
 
 ```bash
-uv run rl @ rl.toml \
+uv run --locked proximax @ rl.toml \
+  --deployment.gpus-per-node 8 \
   --deployment.num-infer-gpus 6 \
   --deployment.num-train-gpus 2 \
   --inference.parallel.dp 6
 ```
 
-The launcher allocates GPUs in order from `CUDA_VISIBLE_DEVICES` (or all visible GPUs): inference first, trainer next. To target a specific physical subset, pin `CUDA_VISIBLE_DEVICES` before launching.
+The launcher assigns GPUs in the order given by `CUDA_VISIBLE_DEVICES`, starting with inference and then the trainer. With an ordinal mask, CUDA stops at the first invalid index. For example, `0,2,-1,1` makes only GPUs 0 and 2 available. You can also supply full `GPU-…` UUIDs. For SGLang, the launcher verifies once at startup that the numeric selectors derived from those UUIDs identify the same GPUs in CUDA and NVML. [CUDA device selection](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-visible-devices)
 
-For quick A/B ablations on the same node, run two RL instances side-by-side in separate tmux sessions, each pinned to half the GPUs and a separate inference port:
-
-```bash
-# session 1, GPUs 0–1, default port 8000
-bash scripts/tmux.sh -s exp1 -o outputs/exp1
-CUDA_VISIBLE_DEVICES=0,1 uv run rl @ rl.toml --output-dir outputs/exp1
-
-# session 2, GPUs 2–3, port 8001
-bash scripts/tmux.sh -s exp2 -o outputs/exp2
-CUDA_VISIBLE_DEVICES=2,3 uv run rl @ rl.toml \
-  --inference.server.port 8001 \
-  --orchestrator.model.client.base-url http://localhost:8001/v1 \
-  --output-dir outputs/exp2
-```
+For side-by-side fixed runs, give each one its own visible GPUs, output root and listening ports. For example, a second two-GPU run can use `CUDA_VISIBLE_DEVICES=2,3` and `--inference.server.port 8001` when the first run uses GPUs 0–1 and port 8000. A managed local client picks up the worker’s port automatically. If both runs publish weights over NCCL, assign separate `weight_broadcast.port` values as well.
 
 #### SFT and Torchrun
 
-`uv run sft` handles distributed launch internally. To scale from 1 to N GPUs, set the deployment GPU count (or just let it pick up `WORLD_SIZE`). For non-default layouts, the manual equivalent is:
+The SFT launcher starts one trainer process per requested GPU. To train on eight GPUs on one host, set the allocation in an SFT TOML.
 
-```bash
-uv run torchrun \
-  --nproc-per-node 8 \
-  --local-ranks-filter 0 \
-  src/prime_rl/trainer/sft/train.py @ sft.toml
+```toml
+[deployment]
+type = "single_node"
+gpus_per_node = 8
+num_gpus = 8
 ```
 
-`--local-ranks-filter 0` keeps console output to rank 0 only; per-rank stdout/stderr is still captured in `<output_dir>/logs/trainer/torchrun/`.
+Run `uv run --locked sft @ sft.toml`. The launcher passes `num_gpus` to `torchrun --nproc-per-node` and captures per-rank output under `<output_dir>/logs/trainer/torchrun/`. Use `log.ranks_filter` to choose which ranks appear in the console.
 
 ### Multi-Node
 
-Multi-node deployments (RL or SFT) are launched via [SLURM](#slurm) — set `[deployment] type = "multi_node"` plus the matching `[slurm]` block, and the launcher writes the sbatch script that places inference, orchestrator, and trainer across the requested nodes with the inter-process wiring set up correctly. See [SLURM § Examples](#examples) for full configs.
+Fixed multi-node deployments (RL or SFT) are launched via [SLURM](#slurm) — set `[deployment] type = "multi_node"` plus the matching `[slurm]` block, and the launcher writes the sbatch script that places inference, orchestrator, and trainer across the requested nodes with the inter-process wiring set up correctly. See [SLURM § Examples](#examples) for full configs.
 
 ## Parallelism Knobs
 
@@ -83,16 +73,18 @@ FSDP2 is the default model sharding strategy. By default the trainer fully shard
 
 | Knob | Effect |
 |---|---|
-| `trainer.model.dp_replicate` | Number of dimensions to **replicate** instead of shard. Set to 2 to run 2-way DP replication × FSDP sharding within each replica — useful for very large clusters where pure FSDP communication dominates. |
+| `trainer.model.dp_replicate` | Number of data-parallel replicas. Each replica shards the model across its own group. Set to 2 to run 2-way DP replication × FSDP sharding within each replica — useful for very large clusters where pure FSDP communication dominates. |
 | `trainer.model.reshard_after_forward` | If `true` (default), parameters are resharded after the forward pass to free memory; the backward pass re-gathers. Set `false` to keep params resident — faster but more memory. |
 | `trainer.model.fsdp_cpu_offload` | Offload params + grads + optimizer state to CPU. Big memory win, large throughput hit. |
 | `trainer.model.optim_cpu_offload` | Offload only optimizer state. Mid-ground — small throughput cost, decent memory savings, especially at low GPU count. |
+
+For single-run dense Llama, Qwen3 and Qwen3.5 text RL with HSDP, the policy trainer reduce-scatters gradients within each shard group on every microbatch and averages the accumulated shards across replicas on the final backward. This requires FP32 reduction and applies with optimizer-state offload. Other model families, FSDP CPU offload, expert parallelism, LoRA, FP8, multimodal batches and concurrent-run training keep the per-microbatch all-reduce.
 
 ### Expert Parallelism
 
 EP shards MoE expert weights across the EP mesh, dramatically reducing the FSDP communication volume per layer and improving the training throughput. EP is only available with the custom model implementation (`model.impl = "custom"` or `"auto"` for supported families).
 
-`ep` defaults to `"auto"`, which resolves at startup to the largest valid EP degree up to 8. It loads the model config to read `num_experts`, then picks the biggest divisor of `num_experts` that also divides the FSDP island size (`world_size // dp_replicate`), is a multiple of `cp`, and is <= 8. For non-MoE models, resolves to 1 (no-op). Set `ep` to an explicit integer to override:
+`ep` defaults to `"auto"`, which resolves at startup to the largest valid EP degree up to 8. It loads the model config to read `num_experts`, then picks the biggest divisor of `num_experts` that also divides the FSDP island size (`world_size // dp_replicate`), is a multiple of `cp`, and is <= 8. The selected implementation must contain a routed layer after any `model.debug.num_layers` truncation. Dense-only selections use EP1. The pinned DeepEP backend supports automatic EP2, EP4 or EP8 and requires at least one compatible width. Set `ep` to an explicit integer to override:
 
 ```toml
 [trainer.model]
@@ -105,25 +97,23 @@ ep_comm_backend = "torch"  # or "deepep"
 
 ### Context Parallelism
 
-CP shards a single sequence across multiple GPUs along the token dimension — for long-context sequences. We reccomend using `ulysses` style CP for most of the models to get the most throughput. Some models (e.g. GLM-5) only support `ring` style CP. Wrong setting will be rejected on validation.
+Context parallelism (CP) divides a physical token row across GPUs. At a fixed GPU count, CP2 halves the number of independent rows the trainer processes concurrently. It can reduce activation memory for long sequences. Compare useful tokens per second on the same training batch when choosing a degree.
 
 ```toml
 [trainer.model]
-impl = "custom"
-attn = "flash_attention_2"   # or fa3 / fa4
-cp = 2                       # CP degree
-cp_style = "ulysses"         # "ring"
+cp = 2
+cp_style = "ulysses"
 ```
+
+For dense Qwen3.5 text, use the HF backbone. For Qwen3.5 MoE, use the native model with `impl = "auto"` or `"custom"`. The trainer passes the full row's sequence boundaries to each layer. A DeltaNet layer exchanges recurrent state and the causal convolution's preceding tokens when a sequence continues across GPUs. Both operations reset at the start of an independent packed sequence. Full-attention layers redistribute heads, apply varlen causal attention to each original sequence and return the local token slice. RL and concatenated SFT use the same kernels.
+
+The packed full-attention backend also supports Qwen3 and Qwen3-MoE, plus the HF Qwen2, Llama and Mistral text decoders. The CP degree must divide the number of query heads. Grouped-query attention repeats KV heads only as needed. Use shard-independent rotary frequencies. Qwen3-MoE custom FlashAttention supports sliding windows. Automatic model selection uses HF for eager attention, sliding-window SDPA, attention dropout or routed expert activations other than SiLU. HF sliding windows and attention dropout with CP require Ulysses. Positive dropout with FlashAttention requires FA2. CP defaults to one. [Kernel selection](attention.md)
+
+For an exact continuation, resume historical native Qwen3-MoE runs on their original code if their configuration now selects HF, enables attention bias, or requests sliding windows. HF stores expert weights and optimizer slots under different parameter names. Its router computes logits in the model's compute dtype, which can change near-tied expert choices from native FP32 routing. Earlier native runs with `attention_bias = true` also lack the current output-projection bias, and earlier native sliding-window runs used full attention. For a new run with corrected semantics, use a compatible HF-format weight export and initialize fresh optimizer state.
 
 ### Activation Checkpointing and Offloading
 
-| Knob | Memory ↓ | Throughput ↓ |
-|---|---|---|
-| `trainer.model.ac` | large | ~25% |
-| `trainer.model.ac.mode = "selective"` | medium | small | 
-| `trainer.model.ac_offloading` | extra | a bit more |
-
-AC and AC offloading are enabled by default (full mode). For the best memory/throughput tradeoff, switch to selective AC (custom impl only):
+By default, full activation checkpointing recomputes transformer blocks during backward. Activation offloading also moves saved activations to host memory. To reduce recomputation in a supported custom model, checkpoint selected submodules.
 
 ```toml
 [trainer.model.ac]
@@ -131,11 +121,11 @@ mode = "selective"
 targets = ["norm", "attn_proj"]  # see Reference for the full list per architecture
 ```
 
-`ac_offloading` is also on by default with `max_inflight_activations = 5`. We've observed this feature to be very effective, lowering the peak memory usage by 30-40% in some cases, while only lossing ~3-5% of throughput. To disable either, set `model.ac = "None"` or `model.ac_offloading = "None"`.
+The offloader keeps up to five activations in flight by default. Lower `max_inflight_activations` to save GPU memory at the possible cost of less overlap. To turn off activation checkpointing entirely, pass `--trainer.model.ac None --trainer.model.ac-offloading None` to the RL launcher. Offloading depends on checkpointing, so leaving it enabled turns checkpointing back on. [Trainer config](../packages/proximax-configs/src/prime_rl/configs/trainer.py)
 
 ### Optimizer Offloading
 
-Offloading optimizer states to CPU is enabled by default (`optim_cpu_offload = true`) — a near-free memory win at low GPU counts:
+Fixed runs offload optimizer state to host memory by default. Measure the effect on update time on your own host. Native Elastic requires optimizer CPU offload to be disabled.
 
 ```toml
 [trainer.model]
@@ -146,25 +136,28 @@ Mutually exclusive with `fsdp_cpu_offload`. Also incompatible with `trainer.max_
 
 ### LM Head Chunking
 
-The vanilla LM head materializes a `[batch * seq, vocab]` logits tensor on every step — a major memory tax when the vocabulary is large (often >100K). `fused_lm_head_token_chunk_size` swaps in a custom fused linear + logprob/entropy kernel that streams through `chunk_size` tokens at a time, avoiding the materialization. It defaults to `1024` for RL training:
+The vanilla LM head materializes a `[batch * seq, vocab]` logits tensor on every step — a major memory tax when the vocabulary is large (often >100K). `fused_lm_head_token_chunk_size` swaps in a custom fused linear + logprob/entropy kernel that streams through `chunk_size` tokens at a time, avoiding the materialization. It defaults to `4096` for RL training (`1024` when `qwen3_5_stable_packing = true` leaves it unset, the only value that mode accepts):
 
 ```toml
 [trainer.model]
-fused_lm_head_token_chunk_size = 1024       # default
+fused_lm_head_token_chunk_size = 4096       # default
 # fused_lm_head_token_chunk_size = "disabled"  # vanilla LM head
 ```
 
-Drop the chunk size further when peak memory is still tight (e.g. with very long sequences); raise it to amortize kernel-launch overhead. SFT training silently disables this (not supported yet). Only available with `model.impl = "custom"`.
+For ordinary text RL, the fused head projects only rows needed by the policy loss, token metrics, weighted cross-entropy or reference KL. The backbone still processes every prompt token. Nearly fully scored shards, full-token export, custom losses, multimodal batches and qualified stable packing use dense projections.
+
+The head tiles the vocabulary in blocks of up to 8192 entries. A single FP32 logits tile at that width uses 128 MiB with 4096 tokens or 32 MiB with 1024 tokens. Total peak memory also includes intermediate tensors and gradients. RL supports both the head injected into Hugging Face models and the heads in the trainer’s native model implementations. SFT selects its own loss implementation.
 
 ## Memory-Tight Recipe
 
-The kitchen-sink config for fitting large MoE on limited GPUs at acceptable throughput. AC, AC offloading, compile, fused LM head chunking, optimizer offload, and EP auto-resolution are on by default — only CP needs to be set explicitly (and EP overridden if auto-resolution is not desired):
+For a large MoE under memory pressure, use a smaller vocabulary-head chunk and limit in-flight activations. Adjust EP and CP for the available GPUs.
 
 ```toml
 [trainer.model]
 impl = "custom"
 ep = 8
 cp = 2
+fused_lm_head_token_chunk_size = 1024
 
 [trainer.model.ac]
 freq = 1
@@ -173,13 +166,13 @@ freq = 1
 max_inflight_activations = 1
 ```
 
-The defaults already cover: fused LM head chunking (`1024`), `torch.compile` (fullgraph=False), AC (full mode), AC offloading (`max_inflight_activations=5`), and optimizer CPU offload. Walks through every memory lever in order: FSDP+EP shard the weights, CP shards the activations along the token dim, AC + AC offloading shrink the activation footprint, fused LM head chunks the loss, `torch.compile` reduces fragmentation, optim offload moves Adam state off GPU. Apply selectively — each knob has a throughput cost.
+For an ordinary fixed RL run, the defaults already enable a 4,096-token fused head, compilation with `fullgraph = false`, full activation checkpointing, activation offloading and optimizer-state offloading. Change one setting at a time and compare peak memory and completed-update time on the same batch.
 
 ## SLURM
 
 The `rl`, `sft`, and `inference` entrypoints all submit to SLURM when a `[slurm]` table is present — there's no separate entrypoint.
 
-> **The prime-rl checkout and its `uv` venv must live on a shared filesystem** visible to every node. The generated sbatch script runs a single `uv sync --all-extras` on the batch node (not once per node), so all ranks share that one environment — a node-local venv would leave the other nodes stale.
+> Prepare the [training environment](../skills/install/SKILL.md) and any backend-specific extras before submitting. Each node must see the checkout, configs and run outputs at the same paths. The bundled scripts source the project’s `.env`, activate `UV_PROJECT_ENVIRONMENT` (default `.venv`) and run with dependency syncing disabled. Run-relative paths in child configs resolve from the directory where the job script was generated, including when that directory differs from the checkout. For a node-local environment, prepare it on every node and set `slurm.shared_fs = false` to check each node before starting the workers.
 
 ### Activation
 
@@ -196,8 +189,8 @@ job_name = "my-rl-run"
 Launch:
 
 ```bash
-uv run rl @ base_rl.toml @ my_slurm.toml             # submits via sbatch
-uv run rl @ base_rl.toml @ my_slurm.toml --dry-run   # writes the sbatch script + resolved config, exits
+uv run --locked proximax @ base_rl.toml @ my_slurm.toml             # submits via sbatch
+uv run --locked proximax @ base_rl.toml @ my_slurm.toml --dry-run   # writes the sbatch script + resolved config, exits
 ```
 
 ### `[deployment]` Block
@@ -224,41 +217,53 @@ gpus_per_node = 8
 
 ### Examples
 
-Full multi-node configs ship in [`examples/multinode/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/multinode):
+The [multi-node SFT example](../examples/multinode/sft.toml) requests two nodes for a Qwen MoE. The [historical RL example](../examples/multinode/rl.toml) illustrates a one-trainer-node, one-inference-node NCCL layout. Its legacy `math-env` declaration is rejected by this checkout. [Compatibility inventory](../configs/compatibility.json)
 
-- [`rl.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/examples/multinode/rl.toml) — two-node RL run with NCCL weight broadcast on a 30B MoE policy.
-- [`sft.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/examples/multinode/sft.toml) — two-node SFT against the same model.
+#### Fixed two-node Qwen3-30B-A3B RL
 
-For inference-only multi-node, set `[deployment] type = "multi_node"` on an inference TOML — each node runs an independent vLLM replica (TP and DP must fit within one node), and the launcher prints one URL per node. Front the URLs with a router or point clients at any of them.
+The [native reverse-text recipe](../configs/native/reverse_text_moe_slurm.toml) requests two eight-GPU nodes. One node trains with FSDP and EP8 using FlashAttention 2. The other runs two independent TP4 vLLM servers behind a router. Sampling goes through the router. The orchestrator sends weight update requests to both servers directly. The NCCL group contains one trainer sender and eight inference receivers.
+
+Use a shared checkout and output directory. Prepare the [locked training environment](../skills/install/SKILL.md#native-training-environment), including the FlashAttention 2 extra. Install the pinned `vllm-router` executable from the lock's `disagg` extra on the serving node. Make the model weights available to both nodes, and allow traffic between the allocated nodes for routing, PyTorch rendezvous and NCCL. The trainer node also runs the orchestrator and its local rollout worker. Prepare the [locked chat runtime](../internal/chat_runtime/README.md) where that node can open it at its original absolute path, with the same main Python used to prepare it.
+
+From the repository root on the submission host:
+
+```bash
+export PROXIMAX_SLURM_CHAT_ROOT=/absolute/owned/run-chat-runtime
+export WANDB_MODE=offline
+uv run --locked --no-sync proximax @ configs/native/reverse_text_moe_slurm.toml \
+  --slurm.partition YOUR_GPU_PARTITION --output-dir /shared/outputs/reverse-text-moe --dry-run
+```
+
+Inspect the generated `rl.sbatch` and role configs. Submit that script with `sbatch --export=ALL /shared/outputs/reverse-text-moe/rl.sbatch` from the same shell. The bundled multi-node template uses `PROXIMAX_SLURM_CHAT_ROOT` to start the orchestrator through the prepared runtime with the configured main Python. Trainer and inference startup use the regular project environment. Use a fresh output directory for each run.
+
+The preview establishes placement and config resolution. The recipe leaves optimizer state on the GPUs, so check trainer and inference peak memory on the selected hardware. Confirm that both servers join NCCL and that the trainer completes a finite update with a non-empty training batch. Check that `GET /weight_info` reports version 1 on both serving backends and observe a new rollout started after both adopted it. With three steps this recipe needs only one intermediate NCCL publication. A group with uniform rewards supplies no GRPO gradient and may be filtered before the trainer receives it.
+
+For standalone multi-node vLLM, set `[deployment].type = "multi_node"` in an inference TOML. Each complete TP group on a host serves one endpoint. The job prints one router URL for clients. [Worked two-node example](inference.md#multi-replica)
 
 ### Custom Templates
 
 For unusual partitions, module loads, or environment setup, supply your own Jinja2 template:
 
 ```bash
-uv run rl @ my_config.toml --slurm.template-path path/to/my_template.sbatch.j2
+uv run --locked proximax @ my_config.toml --slurm.template-path path/to/my_template.sbatch.j2
 ```
 
-The default templates live under [`src/prime_rl/templates/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/src/prime_rl/templates) — copy one as a starting point.
+The default templates live under [`src/prime_rl/templates/`](../src/prime_rl/templates/) — copy one as a starting point.
 
 ## Benchmarking
 
-Every entrypoint supports a `--bench` flag that runs a few warm-up + measurement steps with fake data and prints a rich-formatted throughput / MFU table:
+Choose the benchmark for the part of the pipeline you want to measure. The standalone trainer and SFT commands can write trainer throughput to JSON.
 
 ```bash
-# SFT trainer alone
-uv run sft @ sft.toml --bench
-uv run sft ... --data.type fake --data.length variable --bench   # variable-length fake data
-
-# RL trainer alone (no inference involved)
-uv run trainer @ train.toml --data.fake --bench
-
-# Inference alone — start the server normally, then bench the orchestrator
-uv run inference @ infer.toml
-uv run orchestrator @ orch.toml --bench
-
-# Full RL stack (trainer with fake data, inference with real data from orchestrator)
-uv run rl @ rl.toml --bench
+uv run --locked trainer @ train.toml --bench --bench.output-json trainer-bench.json
+uv run --locked sft @ sft.toml --data.type fake --data.length variable --bench
 ```
 
-Persist results with `--bench.output-json`. Use this to compare parallelism configs before committing a multi-day run.
+To time rollouts on an existing endpoint, start inference normally and run the orchestrator in benchmark mode with its client pointed at that endpoint. Run these commands in separate shells.
+
+```bash
+uv run --locked inference @ infer.toml
+uv run --locked orchestrator @ orch.toml --bench
+```
+
+`uv run --locked proximax @ rl.toml --bench` runs the two benchmarks together. The trainer consumes synthetic batches while the orchestrator drives the inference workers. For end-to-end production throughput, time completed optimizer updates on real training batches, including the cost of publishing weights. [Throughput measurement](../internal/THROUGHPUT.md)

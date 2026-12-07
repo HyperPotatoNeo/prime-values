@@ -1,22 +1,23 @@
 # Value functions
 
-Value functions are an optional, independent data plane in an RL run. They do
-not add a value loss to the policy trainer. The policy trainer receives the
-same token ids, sampling log probabilities, masks, and already-computed
-advantages as it does without a critic.
+A critic estimates the return before each sampled action. The orchestrator can subtract that estimate when assigning policy credit. For example, a successful action with return 1 and predicted value 0.7 gets advantage 0.3 under the default value baseline and discount settings. The value trainer learns from the target 1 in a separate optimizer update.
 
 ## Quickstart
 
-Add an empty value-function table. When a GRPO baseline is omitted, enabling
-the value function resolves it to pure per-token GAE (`type = "value"`). The
-empty table uses binary classification over `[0, 1]`, learning rate `1e-5`, a
-one-batch FIFO replay buffer, a one-update critic warmup, and independent
-policy/target lambdas of `1.0`. The critic batch size inherits
-`orchestrator.batch_size`:
+Start from the [native reverse-text critic example](../configs/native/reverse_text_value.toml) for a complete four-GPU run and follow the [fixed local launch instructions](../configs/native/README.md#fixed-local-launch). Its two-update warmup is an explicit example setting. To add a critic to an existing run, include at least one GRPO, ECHO or Duel training environment. A run using ordinary `max_rl` alone cannot enable this critic. [Config resolution](../packages/proximax-configs/src/prime_rl/configs/rl.py)
+
+Choose how the policy will use the critic.
+
+| Intended policy credit | Setting |
+| --- | --- |
+| Learn from token-level value estimates | Enable `[value_function]` and omit the baseline, or explicitly select `type = "value"`. The default warmup is one critic update when any environment uses value-backed credit. |
+| Keep group-mean credit and train a critic for diagnostics | Explicitly select `baseline = { type = "mean" }`. The default warmup is zero when every environment uses group-based credit. |
+
+For a GRPO run with an omitted baseline, this fragment enables value-based credit.
 
 ```toml
 [orchestrator]
-group_size = 2
+group_size = 8
 
 [orchestrator.algo]
 type = "grpo"
@@ -24,14 +25,9 @@ type = "grpo"
 [value_function]
 ```
 
-Run it through the normal entrypoint; the value roles are launched
-automatically:
+The critic defaults to two-bin classification over `[0, 1]`, a learning rate of `1e-5` and a replay buffer holding one critic batch. The batch size inherits `orchestrator.batch_size`. A policy using token-based batching must set `value_function.batch_size` explicitly. The two lambda settings default to 1. [Targets](#trajectory-and-target-contract) · [Other defaults](#configuration-reference)
 
-```bash
-uv run rl @ examples/value_function/rl.toml
-```
-
-Use `uv run rl @ <config> --dry-run` to inspect the fully resolved value,
+Use `uv run --locked proximax @ <config> --dry-run` to inspect the fully resolved value,
 orchestrator, trainer, evaluator, and Slurm configs before allocating GPUs.
 
 By default, value evaluation uses a dedicated model and GPU. To serve requests
@@ -42,10 +38,10 @@ from the live value trainer instead, add:
 placement = "trainer"
 ```
 
-Trainer placement allocates no evaluator GPU or node. Requests queue while the
-value trainer is updating, and training pauses while all trainer ranks evaluate
-one queued batch. This is useful when GPU capacity matters more than independent
-training and serving throughput.
+Trainer placement currently supports dense critics. It allocates no evaluator
+GPU or node. Requests queue while the value trainer is updating, and training
+pauses while all trainer ranks evaluate one queued batch. This is useful when
+GPU capacity matters more than independent training and serving throughput.
 
 ## Runtime topology
 
@@ -103,36 +99,60 @@ Policy inference never waits for the value trainer. If the trainer cannot keep
 up, its producer queue retains a bounded recent window and drops the oldest
 pending training rollout when a newer one arrives. A completed policy
 trajectory does need one evaluator result before its final advantage is known;
-those requests start per rollout and overlap sibling rollout generation.
+rollout-local requests overlap sibling generation. Algorithms that use peer
+verdicts or leave-one-out context start requests once the group is complete.
 The dispatcher continues filling its bounded rollout window while this happens.
 As with any bounded pipeline, an evaluator that remains slower than generation
 can eventually fill that window. Dedicated evaluation never waits for value
 training; trainer placement queues behind its indivisible work. Neither blocks
 policy weight synchronization.
 
-The dedicated evaluator serving copy uses BF16 parameters by default even when the
-trainer keeps FP32 master weights; state loading performs the cast, while value
-outputs, targets, loss reductions, and advantage math remain FP32.
+The dedicated evaluator uses BF16 weights by default. The critic's
+`model.fp8` setting applies to training. A dedicated evaluator uses ordinary
+projections and the non-FP8 expert kernels. For critics that use the
+shared `MoE` or `LatentMoE` layers, the default `moe_router_dtype = "float32"`
+keeps the gate weights and expert-selection biases in FP32 during the initial
+transfer and every update. In this mode the evaluator applies the trainer's
+`value_function.matmul_precision` to its FP32 matrix multiplications. Other
+floating weights use `evaluator.dtype` for storage. The shared native non-FP8
+grouped expert kernels cast both operands to BF16 for the matrix products,
+including with `evaluator.dtype = "float32"`. GPT-OSS uses its own router with
+the model's compute dtype. Value predictions are converted to FP32 for target
+and advantage calculations.
 
 ## Trajectory and target contract
 
-The orchestrator is the only component that has both environment reward and
-the value prediction used for policy credit. For each effective trainable
-sequence, it:
+A scalar rollout reward is a terminal payoff. With the defaults, a payoff of
+1 gives **every eligible action token** a critic target of 1 and a policy
+advantage of `1 - V_before_action`. Prompt and tool tokens remain available as
+context and carry zero training weight.
 
-1. puts the terminal environment reward on the final action token and zero on
-   all earlier action tokens;
-2. evaluates the causal state value for every action token;
-3. computes GAE and lambda returns over action tokens only; and
-4. queues the finalized rollout and its lambda returns for replay while
-   stamping the selected advantage on the policy sample.
+An algorithm can also return one or more `RewardStream` objects per rollout
+from `Algorithm.value_rewards(group)`. A stream identifies an ordered set of
+unique sampled actions using spans from the physical training layout. Reward
+events use zero-based indices within that stream. For example, a three-action
+stream with rewards +2 after action 0 and −1 after action 2 has undiscounted
+targets `[1, -1, -1]`. Multiple events at one action add. An empty tuple
+excludes the rollout from critic evaluation and replay.
 
-Context, prompt, and tool-response tokens are never value-loss members. Packed
-sequences reset both the causal value shift and GAE recursion at every sequence
-boundary. Each rollout retains its arrival-time value predictions and their
-version. Siblings may use different value versions; group completion does not
-trigger another evaluation. With leave-one-out privileged context, the first
-evaluation waits for the complete group and includes all siblings in one request.
+`RewardStream.terminal(spans, payoff)` puts a single payoff after the final
+action of those spans. Duel uses one such stream per eligible role. A
+Proposer receives the selected strong or weak verdict, an Ally receives the
+weak verdict, and an Adversary receives its complement. Both rebuttals of a
+role share a clock in 1-2-2. Each value prediction sees the actual context
+available at that action. Only that role's actions advance its discount and
+bootstrap. See the policy-weight formulas for centered and MaxRL training in the Duel guide.
+[Duel RL](duel-rl.md#learned-role-values)
+
+Algorithms that construct streams set `requires_value_layout = True` to
+retain the physical layout on single-branch rollouts. They can set
+`value_rewards_need_group = True` when reward selection or eligibility needs
+sibling grades. The value trajectory freezes token IDs, action provenance,
+ownership, privileged prefix and sampling policy version before policy
+filtering can change the samples. The same eligible positions receive critic
+targets in replay. A learned policy baseline uses their GAE values.
+
+The evaluator can usually score a rollout while its siblings are still generating. A reward that depends on the group must wait for sibling grades. Siblings can receive scores from different evaluator versions when each is evaluated separately. With privileged leave-one-out context, the eligible siblings share a single evaluation request and therefore one value version.
 
 The policy GAE and critic target have independent lambda values:
 
@@ -151,18 +171,20 @@ diverge.
 
 ### Branched rollouts
 
-Branched traces need no extra setting at the default
+For a scalar terminal payoff, branched traces need no extra setting at the default
 `gamma = gae_lambda = value_target_lambda = 1`: computing each branch
 separately gives every unique trainable token the same Monte Carlo result as
 one stitched sequence.
 
-If branches are successive segments of one episode (for example, after
-context compaction) and temporal credit is enabled, declare that contract on
-the environment's algorithm:
+For supported plain branches that are successive segments of one episode,
+temporal credit requires an explicit contract on the environment algorithm.
+The current native producer rejects semantic-parent/compaction traces before
+credit assignment; this setting does not enable those unsupported traces:
 
 ```toml
 [[orchestrator.train.env]]
-id = "..."
+# Use a reviewed native taskset that actually emits sequential plain branches.
+env.taskset = { id = "your-native-taskset" }
 
 [orchestrator.train.env.algo]
 type = "grpo"
@@ -196,22 +218,14 @@ the exact expectation `0.3`. For a support with more than two points, the same
 projection puts weight on the two adjacent support points in proportion to
 distance.
 
-This is a standard categorical/discrete-regression construction, related to
-the fixed-support projection in [C51](https://arxiv.org/abs/1707.06887) and the
-two-hot critic targets in
-[DreamerV3](https://arxiv.org/abs/2301.04104). Choosing exactly two endpoints
-over `[0, 1]` as the default is specific to binary-reward RL workloads; it is
-not a universal critic default. Tasks whose returns leave `[0, 1]` must widen
-`reward_range`, add support bins, or select MSE regression.
-
-MSE regression remains available with `loss.type = "mse"`. It uses one
-unconstrained linear output: there is no sigmoid, clipping, or other bounding
-activation.
+For a classification critic, choose a `reward_range` wide enough for the targets. Increasing `num_bins` gives finer resolution *inside* that range. For instance, five bins over `[0, 1]` still cannot represent a target of 2. To fit a scalar with an unconstrained linear output, select MSE.
 
 ```toml
 [value_function.loss]
 type = "mse"
 ```
+
+The fixed-support projection is related to [C51](https://arxiv.org/abs/1707.06887) and the two-hot targets in [DreamerV3](https://arxiv.org/abs/2301.04104). [Value head and target projection](../src/prime_rl/value/math.py)
 
 Classification targets outside the configured range fail immediately rather
 than being silently clipped.
@@ -233,15 +247,15 @@ than being silently clipped.
 | `value_function.replay.refill_size` | `capacity` | Hysteretic high-water mark: training begins or resumes after the replay reaches this many rollouts. |
 | `value_function.replay.seed` | `0` | Rank-0 RNG seed for uniform rollout selection. |
 | `value_function.transport.max_pending_rollouts` | `2048` | Producer-side queue bound. Admission never blocks policy processing; a full queue drops its oldest pending rollout. |
-| `value_function.warmup_updates` | automatic | Minimum evaluator version allowed in a policy batch. An omitted setting resolves to `1` when an effective GRPO baseline is value-backed (`value` or `tether`), otherwise `0`; explicit values are preserved. |
-| `value_function.privileged_context` | `task` | `task` reads the optional environment-owned `value_function_prompt`; `group_leave_one_out` conditions each GRPO-family rollout on the other K-1 completed group trajectories and rewards. |
+| `value_function.warmup_updates` | automatic | Minimum evaluator version allowed in a policy batch. Defaults to `1` if any effective GRPO-family or Duel baseline is value-backed and to `0` otherwise. |
+| `value_function.privileged_context` | `task` | `task` reads the optional environment-owned `value_function_prompt`. `group_leave_one_out` conditions eligible GRPO-family and Duel rollouts on the other K-1 completed trajectories and their grades. |
 | `value_function.model` | policy model copy | Optional distinct critic backbone. Its tokenizer IDs must exactly match the policy tokenizer. |
 | `value_function.model.seq_len` | policy `seq_len` | Critic context length. Group LOO mode defaults an omitted value to at least `Kmax * orchestrator.seq_len`; rendered inputs still receive an exact runtime fit check. |
 | `value_function.evaluator.placement` | `dedicated` | `dedicated` uses a separate serving model; `trainer` queues inference on the value-trainer GPUs. |
-| `value_function.evaluator.dtype` | `bfloat16` | Dedicated serving-copy parameter dtype; inactive in trainer placement. |
+| `value_function.evaluator.dtype` | `bfloat16` | Dedicated serving-copy dtype for ordinary weights. Shared MoE layers preserve FP32 routing when configured. Trainer placement uses the live model. |
 | `value_function.evaluator.double_buffer_weights` | `true` | Dedicated placement only: atomically swap weight versions without pausing inference; needs roughly two model copies of GPU memory. |
 | `value_function.evaluator.max_batch_tokens` | `32768` | FIFO coalescing ceiling. A larger single request is served alone. |
-| `value_function.evaluator.max_pending_requests` | `64` | Maximum queued plus running requests accepted by one endpoint. |
+| `value_function.evaluator.max_pending_requests` | `64` | Maximum queued plus running requests per endpoint. The client waits for a replica with request and token capacity. |
 | `value_function.evaluator.max_pending_tokens` | `1048576` | Maximum unpadded tokens across queued plus running requests. Group LOO mode raises an omitted value to at least `Kmax * value_function.model.seq_len`. |
 | `value_function.max_steps` | unset | Optional independent cap on critic updates. |
 | `value_function.ckpt.interval` | unset | Optional periodic value checkpoint interval; normal completion always writes the latest version. |
@@ -258,7 +272,7 @@ Both translations emit `FutureWarning` and will be removed in a future release.
 Every field is also available as a dotted CLI override, for example:
 
 ```bash
-uv run rl @ rl.toml \
+uv run --locked proximax @ rl.toml \
   --value-function.gae-lambda 0.5 \
   --value-function.value-target-lambda 1.0 \
   --value-function.optim.lr 1e-5
@@ -266,17 +280,14 @@ uv run rl @ rl.toml \
 
 ## Baselines
 
-Without `[value_function]`, GRPO keeps the existing group-mean default. With a
-value function enabled, an omitted GRPO baseline resolves to `value`. Any
-explicit baseline remains unchanged. The `baseline` is a discriminated
-configuration with non-value and value-backed choices:
+For one prompt, let `R_i` be rollout i's reward. Let `V_t` be the critic's prediction just before action t. The baseline determines what counts as a better-than-expected action.
 
-- `mean`: standard GRPO, `A = R - mean(R)`;
-- `leave_one_out`: `A_i = R_i - mean(R_{j != i})`;
-- `value`: pure per-token GAE;
-- `tether`: form the critic policy lambda-return
-  `Q_t = V_t + GAE_t(V)`, then subtract the mixed baseline
-  `B_i + rho * (V_t - B_i)`.
+| Baseline | Policy credit |
+| --- | --- |
+| `mean` | Subtract the group's mean reward from `R_i`. This is GRPO's default without a critic. |
+| `leave_one_out` | Subtract the mean reward of the other siblings. Requires at least two group members. |
+| `value` | Use the critic's per-token generalized advantage estimate (GAE). This is the default with a critic and an omitted GRPO baseline. |
+| `tether` | Start with the critic's policy lambda-return `Q_t = V_t + GAE_t(V)`. Subtract a baseline that mixes a group estimate `B_i` with the critic estimate, giving `Q_t - (B_i + rho * (V_t - B_i))`. |
 
 Length penalties remain group-credit-only; when `[value_function]` is enabled,
 set `baseline.type` explicitly to `mean` or `leave_one_out` before configuring
@@ -399,10 +410,9 @@ ordinary one-update cadence when the producer is not overloaded.
 
 ## Monitoring
 
-Enabling the top-level `[wandb]` block propagates the same W&B project, run,
-group, tags, and shared-run identity to the value trainer. Value metrics are
-logged after every critic optimizer update; evaluator and value-queue metrics
-are also logged by the orchestrator.
+To check whether the critic is learning, follow `value/version` and compare its predictions with the targets on the same optimizer batch. To diagnose a policy waiting for warmup, check the evaluator version that actually scored the proposed policy batch. If critic training falls behind, check pending rollouts and dropped-oldest counts. Each answers a different question. [Warmup](#warmup)
+
+The top-level `[wandb]` settings propagate to the value trainer. It reports a set of metrics after each critic update. The orchestrator also reports evaluator and queue activity.
 
 | Metric | Interpretation |
 |---|---|
@@ -463,6 +473,11 @@ tokenizer a critic expects when it is not stored with the critic model. Its
 restores the value model, optimizer, scheduler, and independent value version.
 
 Policy and value checkpoints have separate directories and progress counters.
+On a fixed launch, choose `value_function.ckpt.resume_step` independently of the policy.
+Its default starts a fresh critic, an integer chooses that value version, and `-1`
+chooses the latest stable value version with complete DCP shards. A value checkpoint
+does not record the last actor shipment it consumed. After an actor rewind, the
+latest critic can include learning from later rollouts.
 Resuming one never rewrites the other's step. Dedicated evaluator weights are a
 serving copy reconstructed from the value checkpoint plus subsequent trainer
 publications; trainer placement serves directly from the restored live model.
@@ -495,10 +510,26 @@ evaluator_world_size = 2
 base_url = ["http://value-eval-0:29612", "http://value-eval-1:29612"]
 ```
 
-The launcher replaces evaluator hosts with the allocated nodes. The critic
-world size must be divisible by its `model.dp_replicate`; this is validated
-before submission. The value trainer is sharded across all GPUs on its nodes.
-Each evaluator replica is currently an unsharded, single-GPU model and must fit
+Omit `value_function.model` to inherit the compatible policy backbone. With an
+explicit policy `dp_replicate` or `deployment.nodes_per_fsdp_group`, the
+dedicated critic uses the same number of GPUs per FSDP group on its own training
+allocation. For example, a 24-GPU policy with three 8-GPU groups gives an
+8-GPU critic one group and a 16-GPU critic two groups. A smaller critic uses
+one group. A larger allocation must divide evenly into groups of the policy
+width. The group width counts physical training GPUs, including policy context-parallel
+ranks. The inherited critic uses `cp = 1`. Without an authored policy mesh, the critic
+uses one group. Trainer placement also uses one group.
+
+To configure a separate backbone or group count, supply the critic model
+settings in `[value_function.model]`, including `name` for a distinct
+backbone and `dp_replicate` for its replica count. Omit `name` and `seq_len`
+to use the policy backbone and context length. Other fields in an explicit
+critic model table use their own defaults. A LoRA policy needs an explicit
+critic model table and enough memory to train the full critic. Resolved configs
+retain the critic mesh across policy resizes.
+
+The launcher replaces evaluator hosts with the allocated nodes. Each evaluator
+replica is currently an unsharded, single-GPU model and must fit
 on one GPU (twice with double buffering); the launcher starts one replica per
 evaluator node, so remaining GPUs on that dedicated node are presently unused.
 
@@ -519,21 +550,21 @@ own `max_steps` in serve-only mode until the policy run finishes.
 ## Optional privileged value context
 
 With the default `value_function.privileged_context = "task"`, a native
-Verifiers v1 task may expose the following optional typed field:
+Verifiers v1 task-data object may expose the following optional typed field:
 
 ```python
 import verifiers.v1 as vf
 
 
-class MyTask(vf.Task):
+class MyTaskData(vf.TaskData):
     value_function_prompt: str | None = None
 ```
 
-The taskset decides during task construction whether to populate the field and
-owns the context and prompt wording. A missing or `None` field leaves policy
-and value token streams and credit computation unchanged; algorithms without a
-value evaluator ignore the field. A non-empty string activates conditioning
-without a separate prime-rl flag. Non-string and blank values fail before the
+The taskset decides during task construction whether to populate `task.data.value_function_prompt` and
+owns the context and prompt wording. A missing or `None` field uses the ordinary
+policy and value token streams and credit calculation. Only algorithms with a
+value evaluator use the field. A non-blank string enables conditioning for
+that episode. Other types and blank strings fail before the
 rollout enters group or batch state. Treat the value as the complete content of
 one critic-only system message, fixed for the episode. Do not derive it from
 the rollout response, rewards, `Trace.info`, or other post-action state.
@@ -548,11 +579,11 @@ An environment-specific `TasksetConfig` flag is the natural place for an A/B
 toggle; structured messages, online context, and per-turn insertions are not
 part of this interface.
 
-This is an OPSD-style rendered-token prefix, not a guarantee that every custom
-chat template produces the same bytes as re-rendering one combined
-conversation. Qwen system-prefix behavior and Llama BOS handling are covered;
-add an integration test for another renderer family before using it in a
-production experiment.
+The critic inserts the independently rendered message after any initial BOS.
+A renderer that generates a default system header can therefore expose both
+headers to the critic. OPSD uses the branch's original messages and tools to
+render its demonstration-conditioned system context. See [Reference
+scoring](algorithms.md#reference-scoring).
 
 Conditioned inputs are never truncated. The rendered prefix plus the complete
 policy branch must fit `value_function.model.seq_len`; otherwise the
@@ -573,9 +604,11 @@ For generally available leave-one-out group context, configure:
 privileged_context = "group_leave_one_out"
 ```
 
-At the complete-group barrier, every affected GRPO-family rollout receives one
-critic-only system prefix containing the other K-1 trajectories and their
-finite scalar rewards. The versioned JSON preserves sampled reasoning and
+At the complete-group barrier, each eligible GRPO-family or Duel rollout
+receives a critic-only system prefix containing the other K-1 trajectories
+and their scalar rollout rewards. In Duel the peer scalar is its Proposer's
+selected verdict. Each recipient still trains against its own role's return.
+An unresolved peer scalar is represented as JSON `null`. The versioned JSON preserves sampled reasoning and
 output, later user/environment/tool turns, branch parent links, and finish
 reasons. It omits the target rollout and reward, replaces the maximal unsampled
 prompt shared by all K members with content-free structural stubs, and excludes
@@ -602,9 +635,9 @@ The privileged peer data ends above. ...
 
 This mode requires `group_size >= 2` and every member to finish with trainable
 samples; partial groups are dropped before critic I/O. It is incompatible with
-a task `value_function_prompt` and with environments whose rewards require
-group scoring. All K targets are evaluated in one request and receive one value
-version. The automatic sequence-length and queue-token defaults are capacity
+a task `value_function_prompt` and with environments that grade rewards through
+an environment-side group scorer. The eligible targets share one request and one
+value version. The automatic sequence-length and queue-token defaults are capacity
 heuristics only: JSON overhead and branched trajectories can be larger, and
 conditioned inputs are still never truncated. For multi-branch groups, set
 `value_function.evaluator.max_pending_tokens` to cover the sum of every
@@ -612,13 +645,9 @@ conditioned branch in the group; the evaluator client checks this before HTTP I/
 
 ## Scope
 
-Value functions support text models and one RL run. LoRA, VLM inputs,
-expert-router replay, and multi-run value sharing fail validation rather than
-silently behaving incorrectly. Trainer placement supports dense FSDP
-with one data-parallel replica and no context/expert parallelism, FSDP parameter
-CPU offload, DeepEP, or FP8. Dedicated placement retains the broader existing
-value-model topology. The transport, evaluator client, baseline, and value-model
-APIs remain separate from the policy trainer contract.
+The critic supports one policy run, a full-parameter text backbone and context-parallel size one. A policy with LoRA can use an explicitly configured full-parameter critic. Stable Qwen3.5 packing applies to the policy trainer only. When the critic inherits a policy model, the launcher clears that setting and gives the critic its own value head.
+
+Trainer-placed evaluation supports dense FSDP on a single data-parallel replica and requires expert-parallel size one. The critic must fit without FSDP parameter CPU offload, DeepEP or FP8. Dedicated evaluation also supports the value model's qualified expert configurations. [Value capability checks](../packages/proximax-configs/src/prime_rl/configs/value.py) · [Model and deployment resolution](../packages/proximax-configs/src/prime_rl/configs/rl.py)
 
 A distributed-rank failure or independent value-transport peer process
 exit/restart is fatal rather than hot-recoverable; the managed launcher tears

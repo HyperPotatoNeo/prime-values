@@ -1,4 +1,4 @@
-output_dir = "/data/sami_debug/nemotron-debug"
+output_dir = "outputs/nemotron-debug"
 clean_output_dir = true
 max_steps = 5
 seq_len = 2048
@@ -16,7 +16,7 @@ num_infer_nodes = 4
 level = "debug"
 
 [wandb]
-project = "sami_debug_nemotron"
+project = "nemotron-debug"
 name = "nemotron-120b-math"
 
 [weight_broadcast]

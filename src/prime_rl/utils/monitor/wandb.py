@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -15,7 +16,7 @@ import wandb_workspaces.workspaces as ws
 from transformers.tokenization_utils import PreTrainedTokenizer
 from wandb.errors import CommError
 from wandb.sdk.mailbox.mailbox_handle import ServerResponseError
-from wandb_gql import gql
+from wandb_workspaces._graphql import execute_graphql
 
 from prime_rl.configs.shared import WandbConfig, WandbWithExtrasConfig
 from prime_rl.orchestrator.records import public_task_record
@@ -44,6 +45,25 @@ def _loggable_task(task) -> str:
     return json.dumps(elide(public_task_record(task)))
 
 
+def _run_target(run):
+    return {"entity": run.entity, "project": run.project, "run_id": run.id, "base_url": run.settings.base_url}
+
+
+def _validate_target(target, *, run_id, project, entity, mode):
+    if (
+        not isinstance(target, dict)
+        or set(target) != {"entity", "project", "run_id", "base_url"}
+        or any(not isinstance(target.get(key), str) or not target[key] for key in ("project", "run_id", "base_url"))
+        or not isinstance(target.get("entity"), str)
+        or (mode in ("online", "shared") and not target["entity"])
+        or target["run_id"] != run_id
+        or target["project"] != project
+        or (entity is not None and target["entity"] != entity)
+    ):
+        raise ValueError("W&B confirmed target does not match the role stream")
+    return target
+
+
 class WandbMonitor(Monitor):
     """Logs to Weights and Biases."""
 
@@ -56,8 +76,15 @@ class WandbMonitor(Monitor):
         keep_full_history: bool = True,
         train_env_names: list[str] = [],
         eval_env_names: list[str] = [],
+        elastic: dict | None = None,
+        resumed: bool = False,
     ):
         self.config = config
+        # Allocation-owned execution only: the role's context and its persisted key→axis bindings.
+        self._elastic = elastic
+        self._bindings = None
+        self._stream_state_path = None
+        self._stream_state = None
         self.logger = get_logger()
         self.history: list[dict[str, Any]] = []
         self._keep_full_history = keep_full_history
@@ -78,7 +105,11 @@ class WandbMonitor(Monitor):
         # WANDB_MODE=disabled/offline takes precedence over shared mode — shared mode
         # requires a server connection and can't work offline.
         _wandb_mode = os.environ.get("WANDB_MODE")
-        shared_mode = os.environ.get("WANDB_SHARED_MODE") == "1" and _wandb_mode not in ("disabled", "offline")
+        shared_mode = (
+            elastic is None
+            and os.environ.get("WANDB_SHARED_MODE") == "1"
+            and _wandb_mode not in ("disabled", "offline")
+        )
         if shared_mode:
             run_id = os.environ.get("WANDB_SHARED_RUN_ID")
             label = os.environ.get("WANDB_SHARED_LABEL")
@@ -97,7 +128,117 @@ class WandbMonitor(Monitor):
             mode = os.environ.get("WANDB_MODE", "offline" if config.offline else "online")
             settings = wandb.Settings(mode=mode)
             is_online = mode == "online"
+        group = config.group
+        wandb_directory = output_dir
+        upload_config = bool(run_config)
+        upload_payload = None
+        confirmed_target = None
+        if elastic is not None:
+            mode = {"dryrun": "offline", "run": "online"}.get(mode, mode)
+            is_online = mode == "online"
+            # One stable stream per role of the attempt: every generation reattaches to the
+            # same ID. Stopping or parking this process must not publish a final run state, and a
+            # reattachment must not overwrite the frozen requested config.
+            if not isinstance(elastic.get("wandb_run_id"), str) or not elastic["wandb_run_id"]:
+                raise ValueError("Elastic context lacks the role's wandb_run_id")
+            run_id = elastic["wandb_run_id"]
+            group = config.group or elastic["run_uid"]
+            from prime_rl.utils.elastic_execution.metrics import _save_json
 
+            state_dir = elastic.get("metric_state_dir")
+            if state_dir is None:
+                self.logger.warning("Elastic metric_state_dir is absent; provider continuity is attempt-local")
+                state_dir = str(Path(elastic["canonical_dir"]) / "metrics" / elastic["role"])
+            if not isinstance(state_dir, str) or not Path(state_dir).is_absolute():
+                raise ValueError("Elastic metric_state_dir must be absolute")
+            self._state_dir = Path(state_dir)
+            self._state_dir.mkdir(parents=True, exist_ok=True)
+            incarnation = elastic.get("incarnation")
+            if not isinstance(incarnation, str) or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", incarnation):
+                raise ValueError("Elastic W&B requires a safe process incarnation")
+            # The SDK creates debug-log links even with symlink=False. Keep its
+            # mutable session tree outside scientific generation scratch.
+            self._provider_dir = self._state_dir / "provider" / incarnation
+            self._provider_dir.mkdir(parents=True, exist_ok=True)
+            wandb_directory = self._provider_dir
+            self._stream_state_path = self._state_dir / "wandb-stream.json"
+            state_identity = {
+                "schema_version": 1,
+                "run_uid": elastic["run_uid"],
+                "attempt_uid": elastic["attempt_uid"],
+                "role": elastic["role"],
+                "wandb_run_id": run_id,
+                "project": config.project,
+                "entity": config.entity,
+                "mode": mode,
+            }
+            if self._stream_state_path.exists():
+                self._stream_state = json.loads(self._stream_state_path.read_text())
+                if any(self._stream_state.get(key) != value for key, value in state_identity.items()):
+                    raise ValueError("W&B stream identity cannot change within an attempt state directory")
+                if (
+                    type(self._stream_state.get("config_uploaded")) is not bool
+                    or self._stream_state.get("config_upload_state") not in ("NOT_REQUESTED", "ISSUED", "UPLOADED")
+                    or self._stream_state["config_uploaded"]
+                    != (self._stream_state["config_upload_state"] == "UPLOADED")
+                ):
+                    raise ValueError("Logical role W&B config-upload marker is invalid")
+                if "confirmed_target" in self._stream_state:
+                    confirmed_target = _validate_target(
+                        self._stream_state["confirmed_target"],
+                        run_id=run_id,
+                        project=config.project,
+                        entity=config.entity,
+                        mode=mode,
+                    )
+                resumed = True
+            else:
+                self._stream_state = {
+                    **state_identity,
+                    "config_uploaded": False,
+                    "config_upload_state": "NOT_REQUESTED",
+                }
+                _save_json(self._stream_state_path, self._stream_state)
+            upload_config = (
+                upload_config
+                and not self._stream_state["config_uploaded"]
+                and self._stream_state.get("config_upload_state") != "ISSUED"
+            )
+            requested = elastic.get("requested_run_config")
+            if upload_config and (requested is not None or elastic["role"] == "trainer"):
+                # The emitted trainer config carries its rung and selected mesh; upload this role's
+                # section of the attempt's launch-time request instead, read only for this one-time
+                # upload. Actual geometry is reported by the canonical metric scope.
+                from prime_rl.utils.elastic_execution.storage import read_json
+
+                try:
+                    upload_payload = read_json(requested, max_bytes=4 << 20)[elastic["role"]]
+                except (OSError, TypeError, ValueError, KeyError):
+                    upload_payload = None
+                if not isinstance(upload_payload, dict):
+                    upload_config, upload_payload = False, None
+                    self.logger.warning("Elastic role has no readable launch-time request; not uploading a config")
+            if upload_config:
+                # Reserve before SDK/network work. A lost init reply never permits
+                # a later attempt to overwrite an uncertain first config upload.
+                self._stream_state["config_upload_state"] = "ISSUED"
+                _save_json(self._stream_state_path, self._stream_state)
+            elif self._stream_state.get("config_upload_state") == "ISSUED":
+                self.logger.warning("W&B initial config upload is uncertain; preserving the canonical requested config")
+            self._mode = mode
+            settings = wandb.Settings(
+                mode=mode,
+                x_update_finish_state=False,
+                symlink=False,
+                init_timeout=90,
+                x_service_wait=30,
+                finish_timeout=30,
+                finish_timeout_raises=True,
+                **({"base_url": confirmed_target["base_url"]} if confirmed_target else {}),
+            )
+
+        if upload_config and upload_payload is None:
+            upload_payload = run_config.model_dump()
         retryable_errors = (CommError, ServerResponseError) if shared_mode else (CommError,)
 
         def init_wandb(max_retries: int):
@@ -105,14 +246,18 @@ class WandbMonitor(Monitor):
                 try:
                     return wandb.init(
                         id=run_id,
-                        resume="allow" if run_id else None,
-                        project=config.project,
-                        entity=config.entity,
+                        resume="must"
+                        if confirmed_target and mode in ("online", "shared")
+                        else "allow"
+                        if run_id
+                        else None,
+                        project=confirmed_target["project"] if confirmed_target else config.project,
+                        entity=confirmed_target["entity"] if confirmed_target else config.entity,
                         name=config.name,
-                        group=config.group,
+                        group=group,
                         tags=config.tags,
-                        dir=output_dir,
-                        config=run_config.model_dump() if run_config else None,
+                        dir=wandb_directory,
+                        config=upload_payload if upload_config else None,
                         settings=settings,
                     )
                 except retryable_errors as e:
@@ -134,15 +279,41 @@ class WandbMonitor(Monitor):
 
         # Non-primary processes in shared mode wait for the primary to create the run.
         # Everyone else still retries to absorb transient W&B server errors (e.g. 404 on upsertBucket).
-        max_retries = 30 if shared_mode and not primary else 5
+        max_retries = 1 if elastic is not None else 30 if shared_mode and not primary else 5
         self.wandb = init_wandb(max_retries)
+        if elastic is not None:
+            actual_target = _validate_target(
+                _run_target(self.wandb),
+                run_id=run_id,
+                project=config.project,
+                entity=config.entity,
+                mode=mode,
+            )
+            if confirmed_target is not None and actual_target != confirmed_target:
+                raise ValueError("W&B SDK reattached to a different confirmed target")
+            self._stream_state["confirmed_target"] = actual_target
+            if upload_config:
+                self._stream_state.update(config_uploaded=True, config_upload_state="UPLOADED")
+            _save_json(self._stream_state_path, self._stream_state)
 
-        wandb.define_metric("*", step_metric="step")
+        if elastic is None:
+            wandb.define_metric("*", step_metric="step")
+        else:
+            # Each key is bound to its own event axis at first emission (see log_event); the
+            # legacy wildcard would claim every axis for "step".
+            from prime_rl.utils.elastic_execution.metrics import AxisBindings
+
+            self._bindings = AxisBindings(self._state_dir / "provider-axes.json")
+            self._defined: set[str] = set()
+            # A failed candidate generation may already have published rows here. The canonical
+            # reader's commit filter decides what counts; this stream only mirrors it.
+            self.wandb.summary["elastic_provider_rows"] = "uncertain; canonical reader is authoritative"
 
         # Provision the curated "overview" saved view once per project (the run's primary process
         # in shared mode, else the single master). Best-effort: a workspaces/API failure must never
         # take down training.
-        if is_online and (primary if shared_mode else True):
+        provision = elastic is None or (elastic["role"] == "orchestrator" and not resumed)
+        if is_online and provision and (primary if shared_mode else True):
             try:
                 url = ensure_overview_view(
                     self.wandb.entity,
@@ -187,7 +358,79 @@ class WandbMonitor(Monitor):
             return
         if not self.enabled:
             return
+        if self._elastic is not None:
+            self._publish(metrics, axis=self._elastic["metric_axis"], step=step)
+            return
         wandb.log({**metrics, "step": step})
+
+    def log_event(self, metrics: dict[str, Any], *, axis: str, step: int | float) -> None:
+        """Allocation-owned execution only: publish metrics against an explicit event axis."""
+        if self._elastic is None or not self.is_master or not self.enabled:
+            return
+        self._publish(metrics, axis=axis, step=step)
+
+    def bind_metrics(self, keys, *, axis: str) -> None:
+        """Reserve declared producer keys before any competing axis can emit."""
+        if self._elastic is None or not self.is_master or not self.enabled:
+            return
+        for key in keys:
+            self._bindings.bind(key, axis)
+        self._bindings.save()
+
+    def _publish(self, metrics: dict[str, Any], *, axis: str, step: int | float) -> None:
+        # The role's primary axis keeps the "step" alias used by the overview panels; periodic
+        # wall-clock samples keep W&B's "_timestamp"; any other axis is logged under its own name,
+        # reserved among the metric names so a metric of that name is renamed, never overwritten.
+        custom = axis not in (self._elastic["metric_axis"], "wall_time")
+        step_key = (
+            "step" if axis == self._elastic["metric_axis"] else self._bindings.field(axis) if custom else "_timestamp"
+        )
+        payload = {}
+        for key, value in metrics.items():
+            if key == step_key and not custom:
+                continue
+            if key == "step":  # the overview alias travels with rows of other axes; it is never rebound
+                payload[key] = value
+                continue
+            name = self._bindings.bind(key, axis)
+            if name not in self._defined:
+                if name != key:
+                    self.logger.warning(f"W&B metric {key!r} on axis {axis!r} is published as {name!r}")
+                # step_sync=False: the axis value is always logged explicitly with the metric.
+                wandb.define_metric(name, step_metric=step_key, step_sync=False)
+                self._defined.add(name)
+            payload[name] = value
+        self._bindings.save()
+        wandb.log({**payload, step_key: step})
+
+    supports_terminal_close = True
+
+    def close(self, terminal: bool = False, outcome: str | None = None) -> None:
+        """Allocation-owned execution only; otherwise the run finishes at process exit as before.
+
+        A stop or park uploads this session without publishing a final state. Only the stable
+        owner's terminal close publishes the role stream's truthful outcome.
+        """
+        if self._elastic is None or not self.is_master or not self.enabled:
+            return
+        self.wandb.finish()
+        if terminal:
+            from prime_rl.utils.elastic_execution.metrics import provider_call_expired, provider_timeout_path
+
+            if provider_call_expired() or any(
+                provider_timeout_path(self._elastic, type(self).__name__, phase).exists() for phase in ("init", "close")
+            ):
+                return  # A late daemon completion cannot publish a successful terminal state.
+            target = self._stream_state["confirmed_target"]
+            finalize_stream(
+                target["run_id"],
+                project=target["project"],
+                entity=target["entity"],
+                base_url=target["base_url"],
+                outcome=outcome,
+                mode=self._mode,
+                directory=self._state_dir / "finalization",
+            )
 
     def log_samples(self, rollouts: list[Rollout], step: int) -> None:
         """Logs rollouts to W&B table."""
@@ -227,7 +470,7 @@ class WandbMonitor(Monitor):
                     "step": step,
                     "env_name": rollout.env_name,
                     "task": _loggable_task(trace.task),
-                    "task_idx": trace.task.idx,
+                    "task_idx": trace.task.data.idx,
                     "messages": self.tokenizer.decode(token_ids),
                     "input_ids": str(token_ids),
                     "reward": trace.reward,
@@ -265,7 +508,7 @@ class WandbMonitor(Monitor):
                     "step": step,
                     "env": env_name,
                     "task": _loggable_task(trace.task),
-                    "task_idx": trace.task.idx,
+                    "task_idx": trace.task.data.idx,
                     "completion": completion,
                     "reward": trace.reward,
                 }
@@ -288,6 +531,71 @@ class WandbMonitor(Monitor):
         dir_path.mkdir(parents=True, exist_ok=True)
         with open(dir_path / filename, "w") as f:
             json.dump(wandb.summary._as_dict(), f)
+
+
+def finalize_stream(
+    run_id: str,
+    *,
+    project,
+    entity,
+    outcome: str,
+    mode: str = "online",
+    directory=None,
+    init_timeout: float = 60,
+    base_url: str | None = None,
+) -> bool:
+    """Publish one role stream's final state after every writer of it is gone (stable owner only).
+
+    Best effort: bounds its own startup wait and returns False instead of raising, so it cannot
+    hold cleanup. W&B has no cancelled state; the truthful outcome is also written to the summary,
+    and only "finished" exits successfully.
+    """
+    if outcome not in ("finished", "failed", "cancelled"):
+        raise ValueError(f"Unknown terminal outcome: {outcome!r}")
+    if type(init_timeout) not in (int, float) or not math.isfinite(init_timeout) or init_timeout <= 0:
+        raise ValueError("Provider init timeout must be finite and positive")
+    from prime_rl.utils.elastic_execution.metrics import provider_call_expired
+
+    try:
+        if provider_call_expired():
+            return False
+        if mode in ("online", "shared"):
+            target = _validate_target(
+                {"run_id": run_id, "project": project, "entity": entity, "base_url": base_url},
+                run_id=run_id,
+                project=project,
+                entity=entity,
+                mode=mode,
+            )
+        if directory is not None:
+            Path(directory).mkdir(parents=True, exist_ok=True)
+        settings = wandb.Settings(
+            mode=mode,
+            x_update_finish_state=True,
+            init_timeout=init_timeout,
+            finish_timeout=init_timeout,
+            finish_timeout_raises=True,
+            symlink=False,
+            **({"base_url": base_url} if base_url is not None else {}),
+        )
+        run = wandb.init(
+            id=run_id,
+            resume="must" if mode in ("online", "shared") else "allow",
+            project=project,
+            entity=entity,
+            dir=directory,
+            settings=settings,
+        )
+        if mode in ("online", "shared") and _run_target(run) != target:
+            raise ValueError("W&B finalizer did not attach to the confirmed target")
+        if provider_call_expired():
+            return False
+        run.summary["elastic_outcome"] = outcome
+        run.finish(exit_code=0 if outcome == "finished" else 1)
+        return not provider_call_expired()
+    except Exception as error:
+        get_logger().warning(f"Could not publish the final state of W&B stream {run_id}: {error!r}")
+        return False
 
 
 # --- curated "overview" saved view -------------------------------------------------------------
@@ -381,16 +689,16 @@ def build_sections(train_envs: Sequence[str] = (), eval_envs: Sequence[str] = ()
 
 def list_views(entity: str, project: str) -> list[tuple[str, str]]:
     """``(display_name, internal_name)`` for every saved view in the project."""
-    query = gql(
-        """
+    # Use the same transport adapter as Workspace.from_url/save: W&B 0.28 removed
+    # wandb_gql and Api.client in favor of the SDK service transport.
+    query = """
         query Views($entity: String!, $project: String!) {
           project(name: $project, entityName: $entity) {
             allViews(viewType: "project-view") { edges { node { name displayName } } }
           }
         }
         """
-    )
-    res = wandb.Api().client.execute(query, variable_values={"entity": entity, "project": project})
+    res = execute_graphql(wandb.Api(), query, {"entity": entity, "project": project})
     edges = ((res.get("project") or {}).get("allViews") or {}).get("edges") or []
     return [(e["node"]["displayName"], e["node"]["name"]) for e in edges if e.get("node")]
 

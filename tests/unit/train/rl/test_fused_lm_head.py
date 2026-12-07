@@ -4,7 +4,12 @@ from transformers import AutoModelForCausalLM
 from transformers.models.llama.configuration_llama import LlamaConfig
 
 from prime_rl.trainer.models import cast_float_and_contiguous
-from prime_rl.trainer.models.layers.lm_head import FusedOutputLinear, VanillaOutputLinear, inject_prime_lm_head
+from prime_rl.trainer.models.layers.lm_head import (
+    FusedOutputLinear,
+    VanillaOutputLinear,
+    _quack_has_square_dx_chunk,
+    inject_prime_lm_head,
+)
 from prime_rl.trainer.models.llama import LlamaForCausalLM as PrimeRLLlamaForCausalLM
 from prime_rl.trainer.rl.loss import compute_entropy, selective_log_softmax, shift_tensor_left, shift_tensor_right
 from prime_rl.utils.utils import default_dtype
@@ -59,6 +64,149 @@ def test_fused_lm_head_matches_full_logits_forward_and_backward_cpu():
     torch.testing.assert_close(out["entropy"], ent0, rtol=0, atol=1e-5)
     torch.testing.assert_close(grad_hidden1, grad_hidden0, rtol=0, atol=1e-5)
     torch.testing.assert_close(grad_weight1, grad_weight0, rtol=0, atol=1e-5)
+
+
+def test_confident_actions_keep_their_logprob_and_signed_gradient():
+    # One runner-up shares the winner's vocabulary tile; the other is in the next tile.
+    vocab = 8194
+    head = FusedOutputLinear(2, vocab, chunk_size=2)
+    with torch.no_grad():
+        head.weight.fill_(-64)
+        head.weight[8192:, 0] = torch.tensor([32.0, 18.0])
+        head.weight[2, 1], head.weight[8192, 1] = 64, 24
+    hidden = torch.eye(2).unsqueeze(0)
+    labels = torch.tensor([[8192, 2]])
+    temperature = torch.tensor([[1.0, 2.0]])
+    credit = torch.tensor([[0.75, -1.25]])
+    output = head(hidden, labels, temperature)
+    (dw,) = torch.autograd.grad(output["logprobs"], head.weight, credit)
+
+    weight64 = head.weight.detach().double().requires_grad_()
+    logits64 = (hidden.double() @ weight64.T) / temperature.unsqueeze(-1)
+    all_logp = logits64.log_softmax(-1)
+    reference = all_logp.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    (dw64,) = torch.autograd.grad(reference, weight64, credit.double())
+    torch.testing.assert_close(output["logprobs"].double(), reference, rtol=2e-6, atol=0)
+    torch.testing.assert_close(output["entropy"].double(), -(all_logp.exp() * all_logp).sum(-1), rtol=2e-6, atol=0)
+    rows, cols = [8192, 8193, 2, 8192], [0, 0, 1, 1]
+    torch.testing.assert_close(dw[rows, cols].double(), dw64[rows, cols], rtol=2e-6, atol=0)
+
+
+def test_candidate_gradients_keep_duplicate_winner_and_small_rival_credits():
+    vocab, rival, winner = 8194, 2, 8192
+    head = FusedOutputLinear(2, vocab, chunk_size=2)
+    with torch.no_grad():
+        head.weight.fill_(-256)
+        head.weight[rival] = torch.tensor([16.0, 12.0])
+        head.weight[winner] = torch.tensor([16.0, 32.0])
+    hidden = torch.eye(2).unsqueeze(0).requires_grad_()
+    # Rows 0 and 3 share a confident prediction; row 1 ties across vocabulary tiles.
+    occurrences = torch.tensor([1, 0, 0, 1])
+    rows = torch.tensor([0, 1, 3])
+    labels = torch.tensor([[winner, rival, rival, winner]])
+    candidates = torch.tensor(
+        [[[rival, winner, rival], [winner, rival, rival], [winner, rival, rival], [winner, rival, rival]]]
+    )
+    temperatures = torch.tensor([[1.0, 2.0, 1.0, 1.0]])
+    # The rival's credit in row 0 is below one ULP of the summed winner credit and
+    # reverses its derivative. In row 3, equal and opposite credits on the rival
+    # must preserve its contribution from the normalizer. Row 2 is out of scope.
+    credits = torch.tensor([[[1.0, 2**-28, -0.25, 0], [-0.5, 0.75, 1.0, 0], [2, 3, 4, 5], [-1, 0.5, 1, -1]]])
+    with head.restrict_to_rows(rows):
+        out = head(hidden, labels, temperatures, occurrence_rows=occurrences, candidate_ids=candidates)
+    scores = torch.cat((out["logprobs"][..., None], out["topk_logprobs"]), dim=-1)
+    dw, dh = torch.autograd.grad(scores, (head.weight, hidden), credits)
+
+    w64 = head.weight.detach().double().requires_grad_()
+    h64 = hidden.detach().double().requires_grad_()
+    logits64 = h64[:, occurrences[rows]] @ w64.T / temperatures[:, rows, None]
+    logp64 = logits64.log_softmax(-1)
+    ids = torch.cat((labels[..., None], candidates), dim=-1)
+    reference = logp64.gather(-1, ids[:, rows])
+    dw64, dh64 = torch.autograd.grad(reference, (w64, h64), credits[:, rows].double())
+    torch.testing.assert_close(scores[:, rows].double(), reference, rtol=2e-6, atol=0)
+    torch.testing.assert_close(out["entropy"][:, rows].double(), -(logp64.exp() * logp64).sum(-1), rtol=2e-6, atol=0)
+    assert dw64[winner, 1] < 0
+    torch.testing.assert_close(dw[[rival, winner]].double(), dw64[[rival, winner]], rtol=2e-6, atol=0)
+    torch.testing.assert_close(dh.double(), dh64, rtol=2e-6, atol=1e-14)
+
+
+@pytest.mark.parametrize(
+    ("candidates", "credits", "residual"),
+    [([1], [1 + 2**-23, 1], 2**-24), ([1, 0], [1, 1, 2**-28], 2**-29)],
+)
+def test_tied_selected_ids_keep_both_sides_of_a_small_signed_residual(candidates, credits, residual):
+    head = FusedOutputLinear(1, 2, chunk_size=1)
+    with torch.no_grad():
+        head.weight.fill_(1)
+    out = head(torch.ones(1, 1, 1), torch.tensor([[0]]), torch.ones(1, 1), candidate_ids=torch.tensor([[candidates]]))
+    selected = torch.cat((out["logprobs"][..., None], out["topk_logprobs"]), dim=-1)
+    (dw,) = torch.autograd.grad(selected, head.weight, torch.tensor([[credits]]))
+    torch.testing.assert_close(dw[:, 0], torch.tensor([residual, -residual]), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("gap", [20.0, 40.0])
+def test_tied_candidate_credits_preserve_tiny_unselected_mass(gap):
+    head = FusedOutputLinear(1, 3, chunk_size=1)
+    with torch.no_grad():
+        head.weight[:, 0] = torch.tensor([0, 0, -gap])
+    out = head(torch.ones(1, 1, 1), torch.tensor([[0]]), torch.ones(1, 1), candidate_ids=torch.tensor([[[1]]]))
+    (dw,) = torch.autograd.grad(out["logprobs"].sum() + out["topk_logprobs"].sum(), head.weight)
+    tail = torch.tensor(-gap, dtype=torch.float64).exp()
+    expected = torch.tensor([1, 1, -2]) * (tail / (2 + tail))
+    torch.testing.assert_close(dw[:, 0].double(), expected.double(), rtol=2e-6, atol=0)
+
+
+def test_finite_candidate_credits_with_sum_outside_fp32_still_give_finite_gradients():
+    head = FusedOutputLinear(1, 4, chunk_size=1)
+    with torch.no_grad():
+        head.weight.zero_()
+    out = head(torch.ones(1, 1, 1), torch.tensor([[0]]), torch.ones(1, 1), candidate_ids=torch.tensor([[[1]]]))
+    (dw,) = torch.autograd.grad((out["logprobs"].sum() + out["topk_logprobs"].sum()) * 2e38, head.weight)
+    torch.testing.assert_close(dw[:, 0], torch.tensor([1e38, 1e38, -1e38, -1e38]), rtol=1e-6, atol=0)
+
+
+def test_fp64_temperature_retains_its_scaled_row_max_in_backward():
+    head = FusedOutputLinear(1, 2, chunk_size=1)
+    with torch.no_grad():
+        head.weight.fill_(1e8)
+    out = head(torch.ones(1, 1, 1), torch.tensor([[0]]), torch.tensor([[3.0]], dtype=torch.float64))
+    (dw,) = torch.autograd.grad(out["logprobs"].sum(), head.weight)
+    torch.testing.assert_close(dw[:, 0], torch.tensor([1 / 6, -1 / 6]), rtol=1e-7, atol=0)
+
+
+def test_leading_negative_infinity_tile_contributes_zero_mass():
+    head = FusedOutputLinear(1, 8194, chunk_size=1)
+    with torch.no_grad():
+        head.weight.fill_(-torch.inf)
+        head.weight[-2:] = 0
+    hidden, label, temperature = torch.ones(1, 1, 1), torch.tensor([[8192]]), torch.ones(1, 1)
+    out = head(hidden, label, temperature)
+    (dw,) = torch.autograd.grad(out["logprobs"], head.weight)
+    log_two = torch.tensor([[2.0]]).log()
+    torch.testing.assert_close(out["logprobs"], -log_two)
+    torch.testing.assert_close(out["entropy"], log_two)
+    assert torch.count_nonzero(dw[:-2]) == 0
+    torch.testing.assert_close(dw[-2:, 0], torch.tensor([0.5, -0.5]))
+    with torch.no_grad():
+        head.weight.fill_(-torch.inf)
+        undefined = head(hidden, label, temperature)
+        assert undefined["logprobs"].isnan().all() and undefined["entropy"].isnan().all()
+
+
+def test_underflowed_competitor_has_zero_entropy_and_backward_uses_private_state():
+    head = FusedOutputLinear(2, 2, chunk_size=2)
+    with torch.no_grad():
+        head.weight.copy_(torch.tensor([[3e38, 32.0], [-3e38, 12.0]]))
+    out = head(torch.eye(2)[None], torch.zeros(1, 2, dtype=torch.long), torch.ones(1, 2))
+    assert out["entropy"][0, 0] == out["logprobs"][0, 0] == 0
+    # Consumer-side edits to the reported scores must not change the saved Jacobian.
+    out["logprobs"].detach().zero_()
+    (dw,) = torch.autograd.grad(out["logprobs"].sum(), head.weight)
+    mass = torch.tensor(-20.0, dtype=torch.float64).exp()
+    expected = mass / (1 + mass)
+    torch.testing.assert_close(dw[:, 0], torch.zeros(2))
+    torch.testing.assert_close(dw[:, 1].double(), torch.stack((expected, -expected)), rtol=1e-6, atol=0)
 
 
 def test_fused_lm_head_requires_labels():
@@ -390,7 +538,8 @@ def test_hf_model_fused_vs_vanilla_matches():
 
     # Wrap models
     inject_prime_lm_head(model_vanilla, chunk_size=None)
-    inject_prime_lm_head(model_fused, chunk_size=32)
+    # Vanilla under BF16 autocast writes a BF16 projection. Match that output contract.
+    inject_prime_lm_head(model_fused, chunk_size=32, fp32_logits=False)
 
     # Test data
     batch_size, seq_len = 2, 64
@@ -423,3 +572,172 @@ def test_hf_model_fused_vs_vanilla_matches():
     # Compare results
     torch.testing.assert_close(fused_logprobs, vanilla_logprobs, rtol=1e-3, atol=1e-4)
     torch.testing.assert_close(fused_entropy, vanilla_entropy, rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "dtype,softcap,fused_stats",
+    [
+        (torch.bfloat16, None, False),
+        (torch.bfloat16, 3.0, False),
+        (torch.float16, None, False),
+        (torch.bfloat16, None, True),
+        (torch.float16, None, True),
+    ],
+)
+def test_chunked_head_precision_against_dense_reference(dtype, softcap, fused_stats, monkeypatch):
+    from prime_rl.trainer.models.layers.lm_head_gemma import GemmaFusedOutputLinear
+
+    # Three vocabulary tiles, eleven token tiles, partial final tiles on both axes.
+    generator = torch.Generator(device="cuda").manual_seed(427)
+    n, h, v = 53, 32, 2 * 8192 + 17
+    hidden = torch.randn(1, n, h, generator=generator, device="cuda").to(dtype).requires_grad_()
+    weight = (torch.randn(v, h, generator=generator, device="cuda") * 0.3).to(dtype)
+    labels = torch.tensor([0, 8191, 8192, v - 1, -100, v], device="cuda").repeat(9)[:n].view(1, n)
+    temperature = torch.linspace(0.7, 1.6, n, device="cuda").view(1, n)
+    upstream = torch.randn(1, n, generator=generator, device="cuda")
+
+    with torch.device("meta"):
+        head = FusedOutputLinear(h, v, 5) if softcap is None else GemmaFusedOutputLinear(h, v, 5, softcap)
+    head.weight = torch.nn.Parameter(weight)
+    head.triton_grad_device = torch.cuda.current_device() if fused_stats else None
+
+    # Autograd through a single dense FP64 softmax gives an independent reference.
+    # Quantize its derivative exactly once at the BF16/FP16 gradient GEMM boundary.
+    x, w = hidden.detach()[0].double(), weight.double()
+    projection = (x @ w.t()).requires_grad_()
+    logits = projection if softcap is None else softcap * torch.tanh(projection / softcap)
+    scaled = logits / temperature[0, :, None].double()
+    valid = (labels >= 0) & (labels < v)
+    target = scaled.gather(1, labels.clamp(0, v - 1).t()).t()
+    ref_lp = torch.where(valid, target, 0.0) - torch.logsumexp(scaled, dim=1)
+    ref_entropy = -(scaled.softmax(1) * scaled.log_softmax(1)).sum(1)
+    (dlogits,) = torch.autograd.grad(ref_lp, projection, upstream.double())
+    g = dlogits.to(dtype).double()
+    refs = (g @ w, g.t() @ x)
+
+    def run(expect_fused=False):
+        output = head(hidden, labels, temperature)
+        assert output["logprobs"].grad_fn.next_functions[0][0].fused_grad == expect_fused
+        grads = torch.autograd.grad(output["logprobs"], (hidden, head.weight), upstream)
+        assert all(grad.dtype == dtype for grad in grads)
+        actual = (grads[0][0], grads[1])
+        errors = [(a.double() - r).norm() / r.norm() for a, r in zip(actual, refs, strict=True)]
+        return output, errors
+
+    if fused_stats:
+        from unittest.mock import Mock
+
+        from prime_rl.trainer.models.layers import rl_head_triton
+
+        grad = Mock(wraps=rl_head_triton.logit_grad)
+        monkeypatch.setattr(rl_head_triton, "logit_grad", grad)
+    result, errors = run(fused_stats and dtype == torch.bfloat16)
+    if fused_stats:
+        expected = (n // head.chunk_size) * (v // 8192) if dtype == torch.bfloat16 else 0
+        assert grad.call_count == expected
+        assert all(args[0].shape == (head.chunk_size, 8192) for args, _ in grad.call_args_list)
+
+    torch.testing.assert_close(result["logprobs"].double(), ref_lp, rtol=0, atol=4e-6)
+    torch.testing.assert_close(result["entropy"][0].double(), ref_entropy, rtol=0, atol=8e-6)
+
+    head.fp32_grad_accumulation = False
+    forward_only, rounded_errors = run()
+    torch.testing.assert_close(forward_only["logprobs"], result["logprobs"], atol=4e-6 if fused_stats else 0, rtol=0)
+    for err, rounded in zip(errors, rounded_errors, strict=True):
+        assert err < 0.3 * torch.finfo(dtype).eps
+        assert err < rounded
+
+    head.fp32_logits = False
+    legacy, _ = run()
+    legacy_error = (legacy["logprobs"].double() - ref_lp).abs().mean()
+    assert legacy_error > 10 * (result["logprobs"].double() - ref_lp).abs().mean()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("train_weight", [False, True])
+def test_cuda_autocast_head_replays_operands_and_returns_original_gradient_dtype(train_weight):
+    torch.manual_seed(338)
+    head = FusedOutputLinear(32, 129, 7).cuda()
+    head.weight.requires_grad_(train_weight)
+    hidden = torch.randn(1, 11, 32, device="cuda", dtype=torch.bfloat16, requires_grad=not train_weight)
+    labels = torch.arange(11, device="cuda").unsqueeze(0)
+    temperature = torch.ones(1, 11, device="cuda")
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        lp = head(hidden, labels, temperature)["logprobs"]
+    loss = -lp.mean()
+    loss.backward()
+
+    x, w = hidden.detach()[0].double(), head.weight.detach().bfloat16().double()
+    logits = (x @ w.t()).requires_grad_()
+    ref_lp = logits.log_softmax(1).gather(1, labels.t()).t()
+    (g,) = torch.autograd.grad(-ref_lp.mean(), logits)
+    g = g.bfloat16().double()
+    torch.testing.assert_close(lp.double(), ref_lp, atol=2e-6, rtol=0)
+    if train_weight:
+        torch.testing.assert_close(head.weight.grad, (g.t() @ x).float(), atol=1e-7, rtol=2e-5)
+        assert hidden.grad is None
+    else:
+        torch.testing.assert_close(hidden.grad[0], (g @ w).bfloat16(), atol=0, rtol=0)
+        assert head.weight.grad is None
+
+
+@pytest.mark.gpu
+def test_fused_stats_preserve_masked_nan_gradient():
+    # Zero upstream times a NaN probability must keep the baseline NaN gradient.
+    torch.manual_seed(4)
+    head = FusedOutputLinear(16, 8192 + 17, 2).to(device="cuda", dtype=torch.bfloat16)
+    hidden = torch.randn(1, 3, 16, device="cuda", dtype=torch.bfloat16)
+    hidden[0, 1, 1] = torch.nan
+    hidden.requires_grad_()
+    labels = torch.tensor([[8192, 128, -100]], device="cuda")
+    upstream = torch.tensor([[0.4, 0.0, -0.9]], device="cuda")
+    temp = torch.tensor([[0.7, 1.3, 2.0]], device="cuda")
+
+    def run(value):
+        head.triton_grad_device = torch.cuda.current_device() if value else None
+        result = head(hidden, labels, temp)
+        assert result["logprobs"].grad_fn.next_functions[0][0].fused_grad == value
+        grads = torch.autograd.grad(result["logprobs"], (hidden, head.weight), upstream)
+        return result["logprobs"], result["entropy"], *grads
+
+    eager, fused = run(False), run(True)
+    for a, b in zip(eager, fused, strict=True):
+        torch.testing.assert_close(a, b, rtol=2e-3, atol=5e-6, equal_nan=True)
+    assert eager[2][0, 1].isnan().all()
+
+
+@pytest.mark.gpu
+def test_fused_stats_preserve_eager_label_dtypes():
+    head = FusedOutputLinear(16, 8192 + 17, 3).to(device="cuda", dtype=torch.bfloat16)
+    hidden = torch.randn(1, 3, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    # Eager converts the per-tile gather indices to int64 and accepts these integral-valued FP32 labels.
+    labels = torch.tensor([[0.0, 64.0, 127.0]], device="cuda")
+    temperature = torch.ones_like(labels)
+
+    def run(flag):
+        head.triton_grad_device = torch.cuda.current_device() if flag else None
+        result = head(hidden, labels, temperature)
+        assert not result["logprobs"].grad_fn.next_functions[0][0].fused_grad
+        return result["logprobs"], *torch.autograd.grad(result["logprobs"].sum(), (hidden, head.weight))
+
+    for a, b in zip(run(False), run(True), strict=True):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("rows", "hidden", "expected"),
+    [
+        (2, 128, True),  # tiny shard
+        (1920, 2048, False),
+        (1921, 2048, True),  # first padded tail reaching hidden
+        (2048, 2048, True),  # 4096-token SFT pack at CP2
+        (2049, 2048, False),
+        (4096, 2048, False),  # the same pack at CP1
+        (4096 + 1921, 2048, True),  # ragged final chunk after a full one
+        (4097, 4096, True),  # square first chunk despite a short tail
+        (8192, 5120, False),  # hidden wider than the largest chunk
+    ],
+)
+def test_quack_square_dx_geometry(rows, hidden, expected):
+    assert _quack_has_square_dx_chunk(rows, hidden, chunk_size=4096) is expected

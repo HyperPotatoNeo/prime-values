@@ -47,8 +47,8 @@ def predict_values(
 def _classification_target_distribution(targets: Tensor, config: ClassificationValueLossConfig) -> Tensor:
     """Project scalar targets onto adjacent support bins without changing their expectation."""
     low, high = config.reward_range
-    tolerance = 1e-5 * max(high - low, 1.0)
-    invalid = (targets < low - tolerance) | (targets > high + tolerance)
+    minimum, maximum = config.tolerated_target_range
+    invalid = ~(targets.ge(minimum) & targets.le(maximum))
     if bool(invalid.any()):
         raise ValueError(
             f"classification value target {targets[invalid][0].item()} is outside reward_range={config.reward_range}"

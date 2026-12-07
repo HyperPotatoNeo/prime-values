@@ -16,4 +16,4 @@ gpus_per_node = 8
 
 [slurm]
 job_name = "glm5"
-partition = "cluster"
+# Set partition to the Slurm partition for your deployment.

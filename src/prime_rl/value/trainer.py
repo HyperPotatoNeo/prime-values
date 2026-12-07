@@ -1,18 +1,25 @@
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
-from torch import nn
-from torchtitan.distributed.utils import clip_grad_norm_
 
 from prime_rl.configs.trainer import CheckpointConfig
 from prime_rl.configs.value import ValueFunctionConfig
 from prime_rl.trainer.ckpt import CheckpointManager, setup_ckpt_managers
-from prime_rl.trainer.model import predict_value, setup_value_model, value_model_supports_packing
+from prime_rl.trainer.distributed.grad_norm import clip_grad_norm_
+from prime_rl.trainer.gradient_checkpoint import check_checkpoint_gradient_clipping
+from prime_rl.trainer.model import (
+    model_supports_packed_sequence_metadata,
+    predict_value,
+    setup_value_model,
+    value_model_supports_packing,
+)
 from prime_rl.trainer.optim import setup_optimizer
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.runs import Progress
@@ -22,6 +29,7 @@ from prime_rl.trainer.world import get_world
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.monitor import setup_monitor
+from prime_rl.utils.sequence import prepare_packed_sequence_metadata
 from prime_rl.utils.utils import resolve_latest_ckpt_step
 from prime_rl.value.batch import ValueMicroBatch, pack_value_samples
 from prime_rl.value.math import align_value_logits, compute_value_loss, value_head_output_size
@@ -148,8 +156,29 @@ class ValueTrainerRuntime:
         self.config = config
         self.parallel_dims = parallel_dims
         self.world = get_world()
+        self.execution = None
+        if "PRIME_ELASTIC_CONTEXT" in os.environ:
+            from prime_rl.utils.elastic_execution.value import ValueExecution
+
+            self.execution = ValueExecution.from_environment(
+                rank=self.world.rank, barrier=dist.barrier, world_size=self.world.world_size
+            )
+            if config.output_dir.resolve() != Path(self.execution.context["scratch_dir"]).resolve():
+                raise ValueError("Elastic value output must be its retained owner scratch directory")
         self.ckpt_manager: CheckpointManager | None = None
         resume_step: int | None = None
+        plan = None
+        self._final_snapshot_only = False
+        if self.execution is not None:
+            from prime_rl.utils.elastic_execution.value import plan_value_checkpoints
+
+            plan = plan_value_checkpoints(config.ckpt, self.execution.context)
+            if plan["manager"] == "final_snapshot":
+                # Same checkpoint owner; no interval, so it saves only once, in finish().
+                self.ckpt_manager, _ = setup_ckpt_managers(
+                    config.output_dir, CheckpointConfig(output_dir=config.output_dir, interval=None, weights=None)
+                )
+                self._final_snapshot_only = True
         if config.ckpt is not None:
             trainer_ckpt_config = CheckpointConfig(
                 output_dir=config.output_dir,
@@ -164,8 +193,25 @@ class ValueTrainerRuntime:
             else:
                 resume_step = config.ckpt.resume_step
 
+        resume_path = None
+        if self.execution is not None:
+            resume_step, resume_path = plan["resume_step"], plan["resume_path"]
+            if resume_path is None and resume_step is not None:
+                resume_path = self.ckpt_manager.get_ckpt_path(resume_step)
+            if resume_path is not None:
+                self.execution.restore_metadata(resume_path, version=resume_step)
+            if self.ckpt_manager is not None:
+                self.ckpt_manager.owner_pin_aware_gc = True
+        elif resume_step is not None:
+            assert self.ckpt_manager is not None
+            check_checkpoint_gradient_clipping(
+                self.ckpt_manager.get_ckpt_path(resume_step), config.model.ep_comm_backend, config.optim.max_norm
+            )
+        if self.ckpt_manager is not None:
+            self.ckpt_manager.gradient_clipping = (config.model.ep_comm_backend, config.optim.max_norm)
+
         get_logger().info(f"Initializing value model {config.model.name} in {self.world}")
-        self.model: nn.Module = setup_value_model(
+        self.model = setup_value_model(
             config.model,
             parallel_dims,
             output_size=value_head_output_size(config.loss),
@@ -182,7 +228,14 @@ class ValueTrainerRuntime:
         self.progress = Progress(step=0)
         if resume_step is not None:
             assert self.ckpt_manager is not None
-            self.ckpt_manager.load(resume_step, self.model, [self.optimizer], self.scheduler, self.progress)
+            if self.execution is None:
+                self.ckpt_manager.load(resume_step, self.model, [self.optimizer], self.scheduler, self.progress)
+            else:
+                self.ckpt_manager.load_from_path(
+                    resume_path, self.model, [self.optimizer], self.scheduler, self.progress
+                )
+                if self.progress.step != resume_step:
+                    raise ValueError("Restored value progress does not match the independent checkpoint version")
             self.progress.step = resume_step
             get_logger().info(f"Resumed value trainer from version {resume_step}")
 
@@ -194,6 +247,8 @@ class ValueTrainerRuntime:
         self._active: _PreparedBatch | None = None
         self._finished = False
         self.optimizer.zero_grad()
+        if self.execution is not None:
+            self.execution.restored(self.version, restored=resume_step is not None)
 
     @property
     def version(self) -> int:
@@ -258,8 +313,15 @@ class ValueTrainerRuntime:
         metric_state = _ValueMetricState.empty()
         for micro_batch in active.micro_batches:
             input_ids, position_ids, mask, targets = _to_tensors(micro_batch)
-            with maybe_activation_offloading(self.config.model.ac_offloading):
-                logits = predict_value(self.model, input_ids, position_ids)
+            packing_metadata = (
+                prepare_packed_sequence_metadata(
+                    micro_batch.sequence_lengths, total_tokens=input_ids.shape[1], device=input_ids.device
+                )
+                if model_supports_packed_sequence_metadata(self.model)
+                else None
+            )
+            with maybe_activation_offloading(self.config.model.ac_offloading, self.model):
+                logits = predict_value(self.model, input_ids, position_ids, packing_metadata=packing_metadata)
                 logits = align_value_logits(logits, micro_batch.sequence_lengths)
                 loss, metrics = compute_value_loss(logits, targets, mask, self.config.loss, active.scale)
             loss.backward()
@@ -295,7 +357,8 @@ class ValueTrainerRuntime:
             grad_norm = clip_grad_norm_(
                 self.model.parameters(),
                 max_norm=self.config.optim.max_norm,
-                ep_enabled=self.parallel_dims.ep_enabled,
+                parallel_dims=self.parallel_dims,
+                ep_comm_backend=self.config.model.ep_comm_backend,
             )
             if grad_norm.device.type == "cpu":
                 grad_norm = grad_norm.cuda()
@@ -307,6 +370,8 @@ class ValueTrainerRuntime:
         self.progress.step += 1
         self.progress.total_tokens += active.scale
         self.progress.total_samples += len(batch.samples)
+        if self.execution is not None:
+            self.execution.observed_update(batch.policy_version_max)
         if weight_publisher is not None:
             weight_publisher.publish(self.model, self.version)
         checkpoint_seconds = self._checkpoint_if_due()
@@ -332,12 +397,14 @@ class ValueTrainerRuntime:
     def _save_checkpoint(self) -> None:
         assert self.ckpt_manager is not None
         self.ckpt_manager.save(self.version, self.model, [self.optimizer], self.scheduler, self.progress)
+        if self.execution is not None:
+            self.execution.checkpoint(self.ckpt_manager.get_ckpt_path(self.version), self.version)
         self.ckpt_manager.mark_stable(self.version)
         self.ckpt_manager.maybe_clean()
         self._last_checkpoint_version = self.version
 
     def _checkpoint_if_due(self) -> float:
-        if self.ckpt_manager is None:
+        if self.ckpt_manager is None or self._final_snapshot_only:
             return 0.0
         interval_due = (
             self.config.ckpt is not None
@@ -461,4 +528,6 @@ class ValueTrainerRuntime:
                     step=self.version,
                 )
         self.monitor.close()
+        if self.execution is not None:
+            self.execution.finalized(self.version, stage="STATE_FINALIZED")
         self._finished = True

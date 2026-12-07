@@ -1,48 +1,12 @@
 import os
-import shutil
 import signal
 import socket
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Callable, Generator
 
 import pytest
-
-from prime_rl.trainer.world import reset_world
-from prime_rl.utils.logger import reset_logger, setup_logger
-from prime_rl.utils.process import cleanup_process
-
-
-@pytest.fixture(autouse=True)
-def setup_logging():
-    """Auto-fixture to setup logger between tests"""
-    setup_logger("debug")
-    yield
-    reset_logger()
-
-
-@pytest.fixture(autouse=True)
-def setup_env():
-    """Auto-fixture to reset environment variables between tests"""
-    original_env = dict(os.environ)
-    yield
-    os.environ.clear()
-    os.environ.update(original_env)
-
-
-@pytest.fixture(autouse=True)
-def setup_world():
-    """Auto-fixture to reset the world between tests."""
-    yield
-    reset_world()
-
-
-@pytest.fixture(autouse=True, scope="module")
-def cleanup_zombies():
-    """Auto-fixture to cleanup zombies between module tests. Used in CI to avoid zombie processes from previous tests."""
-    subprocess.run(["pkill", "-f", "torchrun"])
-    subprocess.run(["pkill", "-f", "VLLM"])
-    yield
 
 
 @pytest.fixture
@@ -74,11 +38,11 @@ def branch_name() -> str:
 
 @pytest.fixture(scope="session")
 def output_dir(tmp_path_factory: pytest.TempPathFactory) -> Generator[Path, None, None]:
-    """Fixture for temporary output directory for tests with automatic cleanup"""
-    output_dir = Path(os.environ.get("PYTEST_OUTPUT_DIR", tmp_path_factory.mktemp("outputs")))
-    output_dir.mkdir(parents=True, exist_ok=True)
-    yield output_dir
-    shutil.rmtree(output_dir, ignore_errors=True)
+    """Create a disposable session directory under PYTEST_OUTPUT_DIR or pytest's temp root."""
+    parent = Path(os.environ.get("PYTEST_OUTPUT_DIR") or tmp_path_factory.getbasetemp())
+    parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="outputs-", dir=parent, ignore_cleanup_errors=True) as directory:
+        yield Path(directory)
 
 
 @pytest.fixture(scope="session")
@@ -111,6 +75,7 @@ class ProcessResult:
 @pytest.fixture(scope="module")
 def run_process() -> Callable[[Command, Environment, int], ProcessResult]:
     """Factory fixture for running a single process."""
+    from prime_rl.utils.process import cleanup_process
 
     def _run_process(command: Command, env: Environment = {}, timeout: int | None = None) -> ProcessResult:
         """Run a subprocess with given command and environment with a timeout"""

@@ -1,9 +1,11 @@
+import os
 from pathlib import Path
 
 from transformers.tokenization_utils import PreTrainedTokenizer
 
 from prime_rl.configs.shared import PrimeMonitorConfig, WandbWithExtrasConfig
 from prime_rl.utils.config import BaseConfig
+from prime_rl.utils.logger import get_logger
 from prime_rl.utils.monitor.base import Monitor, NoOpMonitor
 from prime_rl.utils.monitor.multi import MultiMonitor
 from prime_rl.utils.monitor.prime import PrimeMonitor
@@ -59,28 +61,70 @@ def setup_monitor(
 
     monitors: list[Monitor] = []
 
-    if wandb_config is not None:
-        monitors.append(
-            WandbMonitor(
-                config=wandb_config,
-                output_dir=output_dir,
-                tokenizer=tokenizer,
-                run_config=run_config,
-                keep_full_history=keep_full_history,
-                train_env_names=train_env_names,
-                eval_env_names=eval_env_names,
+    # Allocation-owned execution only: rank 0 owns the role's canonical stream. It is opened
+    # before any provider so a second writer for this incarnation fails before publishing.
+    canonical = None
+    if "PRIME_ELASTIC_CONTEXT" in os.environ and int(os.environ.get("RANK", os.environ.get("DP_RANK", "0"))) == 0:
+        from prime_rl.utils.elastic_execution.context import load_context
+        from prime_rl.utils.elastic_execution.metrics import CanonicalMonitor, CanonicalWriter
+
+        canonical = CanonicalWriter(load_context())
+
+    def add_provider(provider, **kwargs):
+        try:
+            if canonical is None:
+                instance = provider(**kwargs)
+            else:
+                from prime_rl.utils.elastic_execution.metrics import PROVIDER_INIT_SECONDS, bounded_provider_call
+
+                instance = bounded_provider_call(
+                    lambda: provider(**kwargs),
+                    context=canonical.context,
+                    provider=provider.__name__,
+                    phase="init",
+                    limit=PROVIDER_INIT_SECONDS,
+                    late_result=lambda result: result.close(),
+                )
+            monitors.append(instance)
+        except Exception as error:
+            if canonical is None:
+                raise
+            get_logger().warning(
+                f"{provider.__name__} provider unavailable; canonical metrics continue without it ({error!r})"
             )
+            canonical.record(
+                {},
+                step=None,
+                kind="diagnostic",
+                detail={
+                    "reason": "provider_init_failed",
+                    "provider": provider.__name__,
+                    "error_type": type(error).__name__,
+                },
+                sync=True,
+            )
+
+    if wandb_config is not None:
+        add_provider(
+            WandbMonitor,
+            config=wandb_config,
+            output_dir=output_dir,
+            tokenizer=tokenizer,
+            run_config=run_config,
+            keep_full_history=keep_full_history,
+            train_env_names=train_env_names,
+            eval_env_names=eval_env_names,
+            **({"elastic": canonical.context, "resumed": canonical.resumed} if canonical is not None else {}),
         )
 
     if prime_config is not None:
-        monitors.append(
-            PrimeMonitor(
-                config=prime_config,
-                output_dir=output_dir,
-                tokenizer=tokenizer,
-                run_config=run_config,
-                keep_full_history=keep_full_history,
-            )
+        add_provider(
+            PrimeMonitor,
+            config=prime_config,
+            output_dir=output_dir,
+            tokenizer=tokenizer,
+            run_config=run_config,
+            keep_full_history=keep_full_history,
         )
 
     if len(monitors) == 0:
@@ -89,5 +133,10 @@ def setup_monitor(
         _MONITOR = monitors[0]
     else:
         _MONITOR = MultiMonitor(monitors)
+
+    if canonical is not None:
+        # Outside MultiMonitor, so a canonical write error is never swallowed with provider errors.
+        Monitor.register(CanonicalMonitor)
+        _MONITOR = CanonicalMonitor(_MONITOR, canonical, warn=get_logger().warning)
 
     return _MONITOR

@@ -1,15 +1,24 @@
 import asyncio
 import uuid
 from collections import defaultdict
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from prime_rl.configs.algorithm import GRPOAlgoConfig, MaxRLAlgoConfig
+from prime_rl.configs.value import ValueFunctionConfig
+from prime_rl.orchestrator.algo.base import Algorithm
+from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
+from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
+from prime_rl.orchestrator.filters import ZeroAdvantageFilter
 from prime_rl.orchestrator.metrics import TrainRollouts
 from prime_rl.orchestrator.train_sink import TrainSink
+from prime_rl.orchestrator.types import Rollout
 from prime_rl.orchestrator.value_context import TokenPrefix
 from prime_rl.transport import TrainingSample
+from prime_rl.value.trajectory import snapshot_value_trajectory
 
 
 def _sample() -> TrainingSample:
@@ -33,13 +42,21 @@ def _rollout(
     samples = [_sample() for _ in range(num_samples)] if with_sample and not has_error else []
     return SimpleNamespace(
         env_name="test-env",
-        task=SimpleNamespace(idx=0),
+        task=SimpleNamespace(data=SimpleNamespace(idx=0)),
         has_error=has_error,
+        trainable=True,
         samples=samples,
         reward=1.0,
         value_returns=[[0.0, 1.0] for _ in samples] if samples else None,
         value_version=value_version if samples else None,
         value_prefix=None,
+        value_trajectory=snapshot_value_trajectory(
+            samples,
+            sampled_masks=[sample.mask for sample in samples],
+            layout=None,
+            reward=1.0,
+            policy_version=policy_version,
+        ),
         policy_version=policy_version,
         num_total_tokens=2,
         is_filtered=False,
@@ -64,6 +81,7 @@ def _group_sink(
     sink.scoring_tasks = {}
     sink.train_envs = SimpleNamespace(get=lambda _name: env)
     sink._value_publisher = value_publisher
+    sink._value_loss = ValueFunctionConfig().loss
     sink._value_seq_len = 8 if value_publisher is not None else None
     sink._value_privileged_context = "task"
     sink._next_value_rollout_id = 0
@@ -75,6 +93,115 @@ def _group_sink(
     sink.pre_filter_dropped = 0
     sink.pre_filter_dropped_by_name = {}
     return sink, env
+
+
+def test_proof_group_is_observed_before_training_filters():
+    from prime_rl.orchestrator.proof_metrics import proof_metrics
+
+    async def run_test():
+        group = [_rollout() for _ in range(8)]
+        for i, r in enumerate(group):
+            r.group_id = "proof-group"
+            r.metrics = dict(proof_group_size=8, proof_sol_score=int(i == 0), proof_qwen_score=0, proof_rl_score=0)
+            r.info = {}
+        sink, _ = _group_sink(group, minimum_group_size=2)
+        await sink.process_group(uuid.UUID(int=0))
+        # Only the last sibling is in this reporting window, but the first
+        # sibling's success must determine the completed group's pass@8.
+        metrics = proof_metrics(group[-1:])
+        assert metrics["sol/pass@1"] == 0
+        assert metrics["sol/pass@8"] == 1
+        assert metrics["rl/pass@8"] == 0
+        assert [r.reward for r in group] == [1.0] * 8
+
+    asyncio.run(run_test())
+
+
+def test_reward_source_tally_uses_the_counted_batch_and_postfilter_survivors():
+    counted = [_rollout() for _ in range(4)]
+    overflow, failed_arrival = _rollout(), _rollout(has_error=True)
+    for row in [*counted, overflow, failed_arrival]:
+        row.info, row.metrics = {}, {"proof_sol_reward_selected": 1.0, "proof_rl_score": 1.0}
+        row.advantages = [0.0, 0.5]
+    counted[1].advantages = [0.0, 0.0]
+    counted[1].metrics["duel_rl_valid_group_size"] = 1
+    counted[2].metrics = {"proof_sol_reward_selected": 0.0, "proof_rl_score": 0.0}
+    counted[3].metrics = {}
+    sink, _ = _group_sink(counted, minimum_group_size=2)
+    sink.pending_batch = [*counted, overflow]
+    sink.pending_rollouts = TrainRollouts([*counted, overflow, failed_arrival])
+    sink.batch_size = 4
+    sink.post_filters = [ZeroAdvantageFilter(name="zero_advantage")]
+
+    batch = sink.process_batch()
+    assert len(batch.rollouts) == 6 and sink.pending_batch == [overflow]
+    assert batch.samples == [counted[i].samples[0] for i in (0, 2, 3)]
+    assert batch.training_reward_sources == {
+        "sol": {"counted": 2, "resolved": 2, "eligible_counted": 1, "shipped": 1, "resolved_shipped": 1},
+        "qwen": {"counted": 1, "resolved": 1, "eligible_counted": 1, "shipped": 1, "resolved_shipped": 1},
+        "unknown": {"counted": 1, "resolved": 0, "eligible_counted": 0, "shipped": 1, "resolved_shipped": 0},
+    }
+
+
+@pytest.mark.parametrize(
+    ("rewards", "resolved", "expected_advantages", "shipped"),
+    [
+        ([1.0, 0.0, 1.0], [True, True, False], [0.5, -0.5, 0.0], [0, 1]),
+        ([1.0, 1.0, 0.0], [True, True, False], [0.0, 0.0, 0.0], [0, 1]),
+        ([0.0, 0.0], [True, True], [0.0, 0.0], [0, 1]),
+        ([1.0, 0.0], [True, False], [0.0, 0.0], []),
+        ([1.0, 0.0], [False, False], [0.0, 0.0], []),
+    ],
+)
+@pytest.mark.parametrize("max_rl", [False, True])
+def test_resolved_reward_centering_and_exclusion_without_optional_filters(
+    rewards, resolved, expected_advantages, shipped, max_rl
+):
+    async def run_test():
+        group = [_rollout() for _ in rewards]
+        for rollout, reward, valid in zip(group, rewards, resolved, strict=True):
+            rollout.reward = reward
+            rollout.info = {"prime_rl_reward": {"resolved": valid}}
+            rollout.assign_advantages = Rollout.assign_advantages.__get__(rollout)
+        sink, env = _group_sink(group, minimum_group_size=1)
+        env.algorithm = (
+            MaxRLAlgorithm(MaxRLAlgoConfig(require_resolved_reward=True), MagicMock())
+            if max_rl
+            else GRPOAlgorithm(GRPOAlgoConfig(require_resolved_reward=True), MagicMock())
+        )
+        expected = [a * 2 for a in expected_advantages] if max_rl else expected_advantages
+        await sink.process_group(uuid.UUID(int=0))
+        assert [r.advantages[1] for r in group] == expected
+        assert [r.info["prime_rl_reward_exclude"] for r in group] == [i not in shipped for i in range(len(group))]
+        assert [r.is_filtered for r in group] == [i not in shipped for i in range(len(group))]
+        assert sink.pending_batch == [group[i] for i in shipped]
+        # No optional filters: unresolved samples still cannot reach ANY trainer
+        # loss. Retain resolved uniform groups' existing regularization behavior.
+        sink.batch_size = len(group)
+        sink.pending_rollouts = TrainRollouts(group)
+        sink.post_filters = []
+        assert sink.process_batch().samples == [group[i].samples[0] for i in shipped]
+
+    asyncio.run(run_test())
+
+
+@pytest.mark.parametrize(
+    ("algorithm_type", "require_resolved_reward"), [("max_rl", False), ("echo", True), ("grpo", False)]
+)
+def test_reward_contract_cannot_bypass_resolution_through_another_algorithm(algorithm_type, require_resolved_reward):
+    async def run_test():
+        rollout = _rollout()
+        rollout.info = {"prime_rl_reward": {"resolved": False}}
+        sink, env = _group_sink([rollout], minimum_group_size=1)
+        env.algorithm.config = SimpleNamespace(type=algorithm_type, require_resolved_reward=require_resolved_reward)
+        with (
+            patch("prime_rl.orchestrator.train_sink.materialize_training_data") as materialize,
+            pytest.raises(ValueError, match="require GRPO or MaxRL with require_resolved_reward"),
+        ):
+            await sink.process_rollout(rollout)
+        materialize.assert_not_called()
+
+    asyncio.run(run_test())
 
 
 def test_incomplete_leave_one_out_group_is_dropped():
@@ -122,6 +249,7 @@ def test_group_value_context_requires_the_complete_configured_group():
 def _value_sink(publisher, *, seq_len: int = 8) -> TrainSink:
     sink = TrainSink.__new__(TrainSink)
     sink._value_publisher = publisher
+    sink._value_loss = ValueFunctionConfig().loss
     sink._value_seq_len = seq_len
     sink._next_value_rollout_id = 0
     return sink
@@ -166,12 +294,42 @@ def test_value_rollouts_reject_mixed_target_state_before_publishing():
     publisher.publish.assert_not_called()
 
 
+def test_value_publisher_validates_only_credited_classification_returns():
+    from prime_rl.configs.value import MSEValueLossConfig
+
+    publisher = MagicMock()
+    sink = _value_sink(publisher)
+    rollout = _rollout()
+    rollout.value_returns = [[-40.0, -0.5]]
+    with pytest.raises(ValueError, match="outside reward_range=.*env='test-env'.*branch=0"):
+        sink._publish_value_rollouts([_rollout(), rollout])
+    publisher.publish.assert_not_called()
+    assert sink._next_value_rollout_id == 0
+    rollout.value_returns = [[0.0]]
+    with pytest.raises(ValueError, match="token and target streams must align"):
+        sink._publish_value_rollouts([_rollout(), rollout])
+    publisher.publish.assert_not_called()
+    rollout.value_returns = [[-40.0, -0.5]]
+    sink._value_loss = MSEValueLossConfig()
+    sink._publish_value_rollouts([rollout])
+    assert publisher.publish.call_args.args[0].samples[0].targets == [-40.0, -0.5]
+    sink._value_loss = ValueFunctionConfig().loss
+    rollout.value_returns = [[-40.0, 1.000001]]
+    sink._publish_value_rollouts([rollout])
+    assert publisher.publish.call_count == 2
+
+
 def test_value_rollout_truncates_and_copies_sample_data():
     publisher = MagicMock()
     sink = _value_sink(publisher, seq_len=1)
     rollout = _rollout()
     sample = rollout.samples[0]
     targets = rollout.value_returns[0]
+
+    sample.token_ids[:] = [99, 100]
+    sample.mask[:] = [True, False]
+    rollout.samples.clear()
+    rollout.policy_version = 99
 
     sink._publish_value_rollouts([rollout])
 
@@ -182,6 +340,7 @@ def test_value_rollout_truncates_and_copies_sample_data():
     assert value_sample.token_ids is not sample.token_ids
     assert value_sample.mask is not sample.mask
     assert value_sample.targets is not targets
+    assert publisher.publish.call_args.args[0].policy_version == 0
 
 
 @pytest.mark.parametrize(
@@ -196,6 +355,7 @@ def test_value_rollout_lifts_policy_streams_around_privileged_prefix(insert_at, 
     sink = _value_sink(publisher, seq_len=4)
     rollout = _rollout()
     rollout.value_prefix = TokenPrefix(token_ids=(90, 91), insert_at=insert_at)
+    rollout.value_trajectory = replace(rollout.value_trajectory, prefix=rollout.value_prefix)
     policy_token_ids = list(rollout.samples[0].token_ids)
     policy_mask = list(rollout.samples[0].mask)
     policy_targets = list(rollout.value_returns[0])
@@ -215,13 +375,13 @@ def test_value_prefix_preflight_rejects_overflow_without_exposing_prompt():
     sink = _prefix_sink(seq_len=3)
     sink.renderer.render_ids.return_value = [1, 90, 91]
     rollout = _rollout()
-    rollout.task = SimpleNamespace(idx=7, value_function_prompt="private solved grid")
+    rollout.task = SimpleNamespace(data=SimpleNamespace(idx=7, value_function_prompt="private solved grid"))
 
     with pytest.raises(ValueError, match="merged_tokens=4") as error:
         sink._build_value_prefix(
             rollout,
             rollout.samples,
-            prompt=rollout.task.value_function_prompt,
+            prompt=rollout.task.data.value_function_prompt,
             enabled=True,
         )
 
@@ -235,7 +395,7 @@ def test_value_prefix_preflight_rejects_overflow_without_exposing_prompt():
     assert sink._build_value_prefix(
         rollout,
         rollout.samples,
-        prompt=rollout.task.value_function_prompt,
+        prompt=rollout.task.data.value_function_prompt,
         enabled=True,
     ) == TokenPrefix(
         token_ids=(90, 91),
@@ -248,14 +408,14 @@ def test_missing_or_none_value_prompt_uses_no_prefix_without_rendering():
     rollout = _rollout()
 
     assert sink._build_value_prefix(rollout, rollout.samples, prompt=None, enabled=True) is None
-    rollout.task.value_function_prompt = None
+    rollout.task.data.value_function_prompt = None
     assert sink._build_value_prefix(rollout, rollout.samples, prompt=None, enabled=True) is None
-    rollout.task.value_function_prompt = {"ignored": "without a value function"}
+    rollout.task.data.value_function_prompt = {"ignored": "without a value function"}
     assert (
         sink._build_value_prefix(
             rollout,
             rollout.samples,
-            prompt=rollout.task.value_function_prompt,
+            prompt=rollout.task.data.value_function_prompt,
             enabled=False,
         )
         is None
@@ -267,23 +427,23 @@ def test_value_prefix_preflight_rejects_empty_prompt_and_mixed_bos_branches():
     sink = _prefix_sink()
     sink.renderer.render_ids.return_value = [1, 90]
     rollout = _rollout(num_samples=2)
-    rollout.task = SimpleNamespace(idx=7, value_function_prompt="  ")
+    rollout.task = SimpleNamespace(data=SimpleNamespace(idx=7, value_function_prompt="  "))
 
     with pytest.raises(ValueError, match="non-whitespace"):
         sink._build_value_prefix(
             rollout,
             rollout.samples,
-            prompt=rollout.task.value_function_prompt,
+            prompt=rollout.task.data.value_function_prompt,
             enabled=True,
         )
 
-    rollout.task.value_function_prompt = "hint"
+    rollout.task.data.value_function_prompt = "hint"
     rollout.samples[1].token_ids[0] = 2
     with pytest.raises(ValueError, match="all branches"):
         sink._build_value_prefix(
             rollout,
             rollout.samples,
-            prompt=rollout.task.value_function_prompt,
+            prompt=rollout.task.data.value_function_prompt,
             enabled=True,
         )
 
@@ -291,24 +451,24 @@ def test_value_prefix_preflight_rejects_empty_prompt_and_mixed_bos_branches():
 def test_value_prefix_preflight_rejects_non_string_and_rendered_bos_mismatch():
     sink = _prefix_sink()
     rollout = _rollout()
-    rollout.task = SimpleNamespace(idx=7, value_function_prompt={"oracle": "private"})
+    rollout.task = SimpleNamespace(data=SimpleNamespace(idx=7, value_function_prompt={"oracle": "private"}))
 
     with pytest.raises(TypeError, match="must be a string"):
         sink._build_value_prefix(
             rollout,
             rollout.samples,
-            prompt=rollout.task.value_function_prompt,
+            prompt=rollout.task.data.value_function_prompt,
             enabled=True,
         )
     sink.renderer.render_ids.assert_not_called()
 
-    rollout.task.value_function_prompt = "hint"
+    rollout.task.data.value_function_prompt = "hint"
     sink.renderer.render_ids.return_value = [1]
     with pytest.raises(ValueError, match="rendered to no prefix tokens"):
         sink._build_value_prefix(
             rollout,
             rollout.samples,
-            prompt=rollout.task.value_function_prompt,
+            prompt=rollout.task.data.value_function_prompt,
             enabled=True,
         )
 
@@ -317,7 +477,7 @@ def test_value_prefix_preflight_rejects_non_string_and_rendered_bos_mismatch():
         sink._build_value_prefix(
             rollout,
             rollout.samples,
-            prompt=rollout.task.value_function_prompt,
+            prompt=rollout.task.data.value_function_prompt,
             enabled=True,
         )
 
@@ -332,19 +492,24 @@ def test_overflow_escapes_add_before_rollout_or_pending_state_mutates():
         overflow_sample.logprobs = [0.0, -0.1, -0.2]
         rollout = _rollout()
         rollout.group_id = uuid.UUID(int=1)
-        rollout.task = SimpleNamespace(idx=7, value_function_prompt="private oracle")
+        rollout.task = SimpleNamespace(data=SimpleNamespace(idx=7, value_function_prompt="private oracle"))
         rollout.samples = old_samples
         old_layout = MagicMock()
         rollout.training_layout = old_layout
         rollout.value_prefix = old_prefix
 
         algorithm = SimpleNamespace(
+            action_loss_type="rl",
             value_evaluator=SimpleNamespace(evaluate=AsyncMock()),
             finalize_rollout=AsyncMock(),
         )
         sink = TrainSink.__new__(TrainSink)
         sink.mm_token_type_ids_mapping = None
-        sink.train_envs = SimpleNamespace(get=lambda _name: SimpleNamespace(algorithm=algorithm))
+        sink.train_envs = SimpleNamespace(
+            get=lambda _name: SimpleNamespace(
+                algorithm=algorithm, sampler=SimpleNamespace(samples_from_live_policy=True)
+            )
+        )
         sink._value_seq_len = 3
         sink._value_privileged_context = "task"
         sink.renderer = MagicMock()
@@ -392,7 +557,14 @@ def test_group_value_prefixes_are_assigned_atomically_after_preflight():
         sink.renderer = MagicMock()
         sink.renderer.render_ids.side_effect = [[1, 90], [1, 91, 92, 93]]
         sink.tokenizer = SimpleNamespace(bos_token_id=1)
-        env.algorithm.value_evaluator = MagicMock()
+        evaluator = MagicMock(evaluate=AsyncMock())
+        env.algorithm = Algorithm(
+            GRPOAlgoConfig(),
+            MagicMock(),
+            value_evaluator=evaluator,
+            value_config=ValueFunctionConfig(privileged_context="group_leave_one_out", model={"seq_len": 4}),
+        )
+        env.algorithm.score_group = AsyncMock()
 
         with (
             patch(
@@ -404,7 +576,8 @@ def test_group_value_prefixes_are_assigned_atomically_after_preflight():
             await sink.process_group(uuid.UUID(int=0))
 
         assert [rollout.value_prefix for rollout in rollouts] == old_prefixes
-        env.algorithm.finalize_group.assert_not_awaited()
+        env.algorithm.score_group.assert_not_awaited()
+        evaluator.evaluate.assert_not_awaited()
         assert sink.pending_batch == []
 
     asyncio.run(run_test())
@@ -413,10 +586,14 @@ def test_group_value_prefixes_are_assigned_atomically_after_preflight():
 def test_group_value_context_rejects_task_prompt_before_materialization():
     async def run_test() -> None:
         rollout = _rollout()
-        rollout.task = SimpleNamespace(idx=7, value_function_prompt="conflicting oracle")
+        rollout.task = SimpleNamespace(data=SimpleNamespace(idx=7, value_function_prompt="conflicting oracle"))
         algorithm = SimpleNamespace(value_evaluator=MagicMock())
         sink = TrainSink.__new__(TrainSink)
-        sink.train_envs = SimpleNamespace(get=lambda _name: SimpleNamespace(algorithm=algorithm))
+        sink.train_envs = SimpleNamespace(
+            get=lambda _name: SimpleNamespace(
+                algorithm=algorithm, sampler=SimpleNamespace(samples_from_live_policy=True)
+            )
+        )
         sink._value_privileged_context = "group_leave_one_out"
 
         with (
@@ -469,13 +646,15 @@ def test_process_batch_tracks_actual_shipped_value_versions():
     version_three = _rollout(value_version=3)
     filtered_stale = _rollout(value_version=0)
     filtered_stale.is_filtered = True
+    unresolved_stale = _rollout(value_version=0)
+    unresolved_stale.info = {"prime_rl_reward_exclude": True}
     overflow_stale = _rollout(value_version=0)
     arrival_only_stale = _rollout(value_version=0)
 
     sink = TrainSink.__new__(TrainSink)
-    sink.batch_size = 3
+    sink.batch_size = 4
     sink.token_batch_size = None
-    sink.pending_batch = [version_two, version_three, filtered_stale, overflow_stale]
+    sink.pending_batch = [version_two, version_three, filtered_stale, unresolved_stale, overflow_stale]
     sink.pending_tokens = 0
     sink.pending_rollouts = TrainRollouts([arrival_only_stale])
     sink.post_filters = []
@@ -579,9 +758,52 @@ def test_stop_cancels_scoring_for_incomplete_groups():
 
         sink = TrainSink.__new__(TrainSink)
         sink.scoring_tasks = {1: task}
+        sink.train_envs = [SimpleNamespace(algorithm=SimpleNamespace())]
         await sink.stop()
 
         assert task.cancelled()
         assert sink.scoring_tasks == {}
+
+    asyncio.run(run_test())
+
+
+@pytest.mark.parametrize("recipients", [[], [1, 3]])
+def test_group_value_context_only_renders_eligible_recipients(recipients):
+    async def run_test():
+        rollouts = [_rollout() for _ in range(4)]
+        for row in rollouts:
+            row.value_version = row.value_returns = row.advantages = None
+        sink, env = _group_sink(rollouts, minimum_group_size=1, value_publisher=MagicMock())
+        sink._value_privileged_context = "group_leave_one_out"
+        sink._value_seq_len = 4
+        sink.group_size_for = lambda _: len(rollouts)
+        sink.renderer = MagicMock()
+        sink.renderer.render_ids.side_effect = [[1, 70 + i] for i in recipients]
+        sink.tokenizer = SimpleNamespace(bos_token_id=1)
+        # One group request pins a single evaluator version across all recipients.
+        response = SimpleNamespace(values=[[0.0, 0.0, 0.0] for _ in recipients], version=7)
+        evaluator = MagicMock(evaluate=AsyncMock(return_value=response))
+        algorithm = Algorithm(
+            GRPOAlgoConfig(),
+            MagicMock(),
+            value_evaluator=evaluator,
+            value_config=ValueFunctionConfig(privileged_context="group_leave_one_out", model={"seq_len": 4}),
+        )
+        algorithm.value_rewards_need_group = True
+        algorithm.value_rewards = MagicMock(return_value=[1.0 if i in recipients else () for i in range(len(rollouts))])
+        env.algorithm = algorithm
+        with patch("prime_rl.orchestrator.train_sink.group_leave_one_out_prompts") as prompts:
+            prompts.return_value = [f"peer context {i}" for i in recipients]
+            await sink.process_group(uuid.UUID(int=0))
+        algorithm.value_rewards.assert_called_once_with(rollouts)
+        if recipients:
+            prompts.assert_called_once_with(rollouts, recipients=recipients, special_tokens=())
+            evaluator.evaluate.assert_awaited_once_with([[1, 70 + i, 2] for i in recipients])
+        else:
+            prompts.assert_not_called()
+            evaluator.evaluate.assert_not_awaited()
+        assert sink.renderer.render_ids.call_count == sink._value_publisher.publish.call_count == len(recipients)
+        assert [i for i, row in enumerate(rollouts) if row.value_prefix is not None] == recipients
+        assert [row.value_version for row in rollouts] == [7 if i in recipients else None for i in range(len(rollouts))]
 
     asyncio.run(run_test())

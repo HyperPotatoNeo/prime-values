@@ -7,6 +7,7 @@ from prime_rl.inference.patches import (
     monkey_patch_minimax_m2_for_lora,
     monkey_patch_no_moe_lora,
 )
+from prime_rl.inference.vllm.replay_capture import install as install_sampler_replay
 
 logger = logging.getLogger(__name__)
 
@@ -24,3 +25,7 @@ monkey_patch_fp32_lm_head()
 
 # Install fp32 router logits patch; self-gates on additional_config["fp32_router_logits"]
 monkey_patch_fp32_router_logits()
+
+# All native weight transports import this package in each vLLM worker. The
+# runner enables capture only for inference roles with a configured replay store.
+install_sampler_replay()

@@ -206,6 +206,9 @@ class NemotronHConfig(PretrainedConfig):
         self.load_balance_coeff = load_balance_coeff
         self.use_grouped_mm = use_grouped_mm
 
+        # Transformers normalizes its layer_types vocabulary. Keep the native block names
+        # used by our layer factory separate from the HF mixer's view.
+        kwargs.setdefault("layer_types", list(self.layers_block_type))
         super().__init__(
             pad_token_id=pad_token_id,
             bos_token_id=bos_token_id,

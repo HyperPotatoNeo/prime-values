@@ -6,12 +6,16 @@ from pathlib import Path
 from subprocess import Popen
 from threading import Event, Thread
 
-import tomli_w
-
 from prime_rl.configs.sft import SFTConfig
-from prime_rl.utils.config import cli
+from prime_rl.utils.config import cli, write_resolved_config
 from prime_rl.utils.logger import setup_logger
-from prime_rl.utils.pathing import format_log_message, get_config_dir, get_log_dir, validate_output_dir
+from prime_rl.utils.pathing import (
+    format_log_message,
+    get_config_dir,
+    get_log_dir,
+    prepare_dry_run_output_dir,
+    validate_output_dir,
+)
 from prime_rl.utils.process import (
     DEFAULT_COMMON_ENV_VARS,
     DEFAULT_TRAINER_ENV_VARS,
@@ -21,27 +25,18 @@ from prime_rl.utils.process import (
     set_proc_title,
 )
 
-SFT_TOML = "sft.toml"
+SFT_CONFIG = "sft.json"
 SFT_SBATCH = "sft.sbatch"
-
-
-def write_config(config: SFTConfig, config_path: Path, exclude: set[str] | None = None) -> None:
-    """Write resolved config to disk, excluding launcher-only fields."""
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_dict = config.model_dump(exclude=exclude, exclude_none=True, mode="json")
-    with open(config_path, "wb") as f:
-        tomli_w.dump(config_dict, f)
 
 
 def write_slurm_script(config: SFTConfig, config_path: Path, script_path: Path) -> None:
     """Write the SLURM script to disk."""
-    from jinja2 import Environment, FileSystemLoader
+    from prime_rl.entrypoints.slurm import load_slurm_template
 
     assert config.slurm is not None
     assert config.slurm.template_path is not None
 
-    env = Environment(loader=FileSystemLoader(config.slurm.template_path.parent), keep_trailing_newline=True)
-    template = env.get_template(config.slurm.template_path.name)
+    template = load_slurm_template(config.slurm.template_path)
 
     trainer_env_vars = {
         **DEFAULT_COMMON_ENV_VARS,
@@ -77,17 +72,18 @@ def sft_slurm(config: SFTConfig):
 
     logger = setup_logger(config.log.level or "info", json_logging=config.log.json_logging)
 
-    config_dir = get_config_dir(config.output_dir)
-    config_path = config_dir / SFT_TOML
+    artifact_dir = prepare_dry_run_output_dir(config.output_dir) if config.dry_run else config.output_dir
+    config_dir = get_config_dir(artifact_dir)
+    config_path = config_dir / SFT_CONFIG
     exclude = (
         {"deployment", "slurm", "dry_run", "clean_output_dir"}
         if config.deployment.type == "multi_node"
         else {"slurm", "dry_run", "clean_output_dir"}
     )
-    write_config(config, config_path, exclude=exclude)
+    write_resolved_config(config, config_path, exclude=exclude)
     logger.info(f"Wrote config to {config_path}")
 
-    script_path = config.output_dir / SFT_SBATCH
+    script_path = artifact_dir / SFT_SBATCH
     write_slurm_script(config, config_path, script_path)
     logger.info(f"Wrote SLURM script to {script_path}")
 
@@ -114,9 +110,10 @@ def sft_local(config: SFTConfig):
 
     logger = setup_logger(config.log.level or "info", json_logging=config.log.json_logging)
 
-    config_dir = get_config_dir(config.output_dir)
-    config_path = config_dir / SFT_TOML
-    write_config(config, config_path)
+    artifact_dir = prepare_dry_run_output_dir(config.output_dir) if config.dry_run else config.output_dir
+    config_dir = get_config_dir(artifact_dir)
+    config_path = config_dir / SFT_CONFIG
+    write_resolved_config(config, config_path)
     logger.info(f"Wrote config to {config_path}")
 
     if config.dry_run:
@@ -141,7 +138,7 @@ def sft_local(config: SFTConfig):
         "-m",
         "prime_rl.trainer.sft.train",
         "@",
-        (config_dir / SFT_TOML).as_posix(),
+        config_path.as_posix(),
     ]
 
     logger.info(f"Starting SFT trainer with {config.deployment.num_gpus} GPU(s)")
@@ -207,20 +204,29 @@ def sft_local(config: SFTConfig):
 
 
 def sft(config: SFTConfig):
+    launch = sft_slurm if config.slurm is not None else sft_local
     resuming = config.ckpt is not None and config.ckpt.resume_step is not None
+    if resuming and not config.dry_run:
+        from prime_rl.trainer.sft.checkpoint import preflight_sft_destination
+
+        preflight_sft_destination(config)
     clean = config.clean_output_dir and not os.environ.get("NEVER_CLEAN_OUTPUT_DIR")
-    validate_output_dir(config.output_dir, resuming=resuming, clean=clean)
+    validate_output_dir(
+        config.output_dir,
+        resuming=resuming,
+        clean=clean,
+        dry_run=config.dry_run,
+        ckpt_output_dir=config.ckpt.output_dir if config.ckpt else None,
+    )
+    if config.dry_run:
+        return launch(config)
+
     config.output_dir.mkdir(parents=True, exist_ok=True)
 
-    if not config.dry_run:
-        from prime_rl.trainer.model import pre_download_model
+    from prime_rl.trainer.model import pre_download_model
 
-        pre_download_model(config.model.name)
-
-    if config.slurm is not None:
-        sft_slurm(config)
-    else:
-        sft_local(config)
+    pre_download_model(config.model.name)
+    return launch(config)
 
 
 def main():

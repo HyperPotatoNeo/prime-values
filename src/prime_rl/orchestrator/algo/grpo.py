@@ -7,6 +7,7 @@ import torch
 from prime_rl.configs.algorithm import GRPOAlgoConfig
 from prime_rl.orchestrator.algo.advantage import group_advantages
 from prime_rl.orchestrator.algo.base import Algorithm
+from prime_rl.orchestrator.algo.reward_resolution import resolved_reward_group
 from prime_rl.orchestrator.algo.tether import TetherRuntime
 
 if TYPE_CHECKING:
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
     from prime_rl.orchestrator.types import Rollout
     from prime_rl.utils.client import InferencePool
     from prime_rl.value.client import ValueEvaluatorClient
+    from prime_rl.value.trajectory import ValueRewards
 
 
 class GRPOAlgorithm(Algorithm):
@@ -38,6 +40,8 @@ class GRPOAlgorithm(Algorithm):
         )
         self.length_penalty = config.length_penalty
         self.baseline = config.baseline
+        self.require_resolved_reward = config.require_resolved_reward
+        self.value_rewards_need_group = config.require_resolved_reward
         self.baseline_runtime: TetherRuntime | None = None
         if self.baseline.type == "tether":
             if value_config is None or value_config.model is None:
@@ -59,7 +63,16 @@ class GRPOAlgorithm(Algorithm):
     def minimum_group_size(self) -> int:
         return 2 if self.baseline.effective_group == "leave_one_out" else 1
 
+    def value_rewards(self, group: list[Rollout]) -> list[ValueRewards]:
+        if not self.require_resolved_reward:
+            return super().value_rewards(group)
+        eligible = {id(r) for r in resolved_reward_group(group, required=True)}
+        return [float(r.reward) if id(r) in eligible else () for r in group]
+
     async def score_group(self, group: list[Rollout]) -> None:
+        group = resolved_reward_group(group, required=self.require_resolved_reward)
+        if not group:
+            return
         raw_rewards = [float(rollout.reward) for rollout in group]
         rewards = torch.tensor(raw_rewards, dtype=torch.float32)
         length_penalty = self.length_penalty
@@ -86,12 +99,26 @@ class GRPOAlgorithm(Algorithm):
 
         if baseline.type == "value":
             for rollout in group:
+                trajectory = rollout.value_trajectory
+                if trajectory is not None and isinstance(trajectory.reward, tuple):
+                    for sample, owned in zip(rollout.samples, trajectory.credit_masks(), strict=True):
+                        if any(keep and not eligible for keep, eligible in zip(sample.mask, owned, strict=True)):
+                            weights = sample.rl_weights if sample.rl_weights is not None else sample.mask
+                            sample.rl_weights = [
+                                float(weight) if eligible else 0.0
+                                for weight, eligible in zip(weights, owned, strict=True)
+                            ]
+                    if not trajectory.reward:
+                        rollout.assign_advantages(0.0)
+                        continue
                 if rollout.value_advantages is None:
                     raise RuntimeError("value evaluator did not attach GAE advantages")
                 rollout.assign_advantages([value for branch in rollout.value_advantages for value in branch])
             return
 
         if baseline.type == "tether":
+            if any(r.value_trajectory is not None and isinstance(r.value_trajectory.reward, tuple) for r in group):
+                raise ValueError("TETHER needs a scalar reward for its group baseline")
             assert isinstance(self.baseline_runtime, TetherRuntime)
             self.baseline_runtime.score_group(group)
             return

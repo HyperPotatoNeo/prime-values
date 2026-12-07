@@ -1,33 +1,34 @@
 #!/bin/bash
 
-#SBATCH --job-name={{ job_name }}
+#SBATCH --chdir={{ submit_dir | sbatch_argument }}
+#SBATCH --job-name={{ job_name | sbatch_argument }}
 #SBATCH --nodes={{ num_nodes }}
 #SBATCH --ntasks-per-node=1
 #SBATCH --gres=gpu:{{ gpus_per_node }}
 {% if partition -%}
-#SBATCH --partition={{ partition }}
+#SBATCH --partition={{ partition | sbatch_argument }}
 {% endif -%}
 {% if constraint -%}
-#SBATCH --constraint={{ constraint }}
+#SBATCH --constraint={{ constraint | sbatch_argument }}
 {% endif -%}
 {% if qos -%}
-#SBATCH --qos={{ qos }}
+#SBATCH --qos={{ qos | sbatch_argument }}
 {% endif -%}
 {%- if account %}
-#SBATCH --account={{ account }}
+#SBATCH --account={{ account | sbatch_argument }}
 {%- endif %}
 {%- if time %}
-#SBATCH --time={{ time }}
+#SBATCH --time={{ time | sbatch_argument }}
 {%- endif %}
 {%- if nodelist %}
-#SBATCH --nodelist={{ nodelist }}
+#SBATCH --nodelist={{ nodelist | sbatch_argument }}
 {%- endif %}
 {%- if exclude %}
-#SBATCH --exclude={{ exclude }}
+#SBATCH --exclude={{ exclude | sbatch_argument }}
 {%- endif %}
 #SBATCH --exclusive
-#SBATCH --output={{ output_dir }}/job_%j.log
-#SBATCH --error={{ output_dir }}/job_%j.log
+#SBATCH --output={{ (output_dir | string | replace("%", "%%") ~ "/job_%j.log") | sbatch_argument }}
+#SBATCH --error={{ (output_dir | string | replace("%", "%%") ~ "/job_%j.log") | sbatch_argument }}
 
 # Exit immediately on any failed command so a crash anywhere releases the
 # allocation instead of leaving zombie processes holding nodes.
@@ -51,34 +52,26 @@ export RPC_PORT={{ data_parallel_rpc_port }}
 {%- if router.type == "llm-d" %}
 export DECODE_SIDECAR_PORT={{ router.decode_sidecar_port }}
 {%- endif %}
-{%- elif num_nodes > 1 %}
+{%- elif is_multi_node %}
 export ROUTER_PORT={{ router.port }}
 export BACKEND_PORT={{ backend_port }}
 export RPC_PORT={{ data_parallel_rpc_port }}
 {%- endif %}
 
 # Paths
-export PROJECT_DIR={{ project_dir }}
-export CONFIG_PATH={{ config_path }}
-export OUTPUT_DIR={{ output_dir }}
-mkdir -p $OUTPUT_DIR/logs/inference
-rm -f $OUTPUT_DIR/logs/inference/*.log
-ln -sfn inference/node_0.log $OUTPUT_DIR/logs/inference.log
+export PROJECT_DIR={{ project_dir | shell_quote }}
+export RUN_WORKDIR={{ submit_dir | shell_quote }}
+cd "$RUN_WORKDIR" || exit 1
+export CONFIG_PATH={{ config_path | shell_quote }}
+export OUTPUT_DIR={{ output_dir | shell_quote }}
+mkdir -p "$OUTPUT_DIR/logs/inference"
+ln -sfn inference/node_0.log "$OUTPUT_DIR/logs/inference.log"
 
-# Setup environment
-cd $PROJECT_DIR
-[ -f .env ] && source .env
-source .venv/bin/activate
+# Use the prepared environment on the batch node.
+{% include "_activate.sh.j2" %}
 {% if not shared_fs %}
-# Node-local venv (e.g. UV_PROJECT_ENVIRONMENT on /tmp): a bare `uv sync` would only
-# build the batch node, so srun runs it on every node (one task each) and blocks until
-# all finish. `set -e` above aborts the job if any node's sync fails. Re-source .env
-# inside the task because unexported vars in .env don't cross srun even with normal
-# SLURM env propagation; otherwise uv would silently fall back to the shared .venv.
-srun --ntasks-per-node=1 bash -c 'cd $PROJECT_DIR && { [ -f .env ] && source .env || true; } && uv sync --all-extras'
-{% else %}
-# Shared (NFS) venv: one sync on the batch node populates it for all nodes.
-uv sync --all-extras
+# Verify each node can activate its local environment before starting workers.
+srun --ntasks-per-node=1 bash -c {% filter shell_quote %}{% include "_activate.sh.j2" %}{% endfilter %}
 {% endif %}
 
 # Print inference URLs
@@ -111,7 +104,7 @@ for ((r=0; r<NUM_NODES/NODES_PER_REPLICA; r++)); do
 done
 export INFER_URLS
 export ALL_ROUTER_ARGS
-{%- elif num_nodes > 1 %}
+{%- elif is_multi_node %}
 # External LB: one router on node 0; one endpoint per DP rank (BACKEND_PORT + dp_local) on every node.
 INFER_URLS="http://${HOSTNAMES[0]}:${ROUTER_PORT}/v1"
 DP_PER_NODE={{ dp_per_node }}
@@ -131,55 +124,26 @@ echo "INFER_URLS=${INFER_URLS}"
 
 {% if pre_run_command %}
 # Pre-run command
+cd "$PROJECT_DIR" || exit 1
 {{ pre_run_command }}
+cd "$RUN_WORKDIR" || exit 1
 {% endif %}
-
-# Cleanup stale node-local state from prior jobs. Orphan python/torchrun/vllm
-# processes and vLLM/torch IPC files under /dev/shm and /tmp can survive SLURM
-# termination and cause the next launch to hang (e.g. decode engines stuck at
-# "Waiting for READY message from DP Coordinator"). Harmless on clean nodes.
-#
-# `bash -s` with a heredoc on stdin keeps the script body out of every bash
-# / srun argv — otherwise `pkill -f "[v]llm"` self-matches the cleanup procs
-# because the surviving literal `vllm` strings below appear in the cmdline.
-srun bash -s <<'CLEANUP_SH'
-    pkill -9 -f "[p]ython.*prime_rl" 2>/dev/null
-    pkill -9 -f "[t]orchrun" 2>/dev/null
-    pkill -9 -f "[v]llm-router" 2>/dev/null
-    # llm-d router procs (EPP + Envoy + decode pd-sidecar) left over from a prior run.
-    pkill -9 -f "[e]pp.*pool-name" 2>/dev/null
-    pkill -9 -f "[e]nvoy.*envoy.yaml" 2>/dev/null
-    pkill -9 -f "[p]d-sidecar" 2>/dev/null
-    pkill -9 -f "[v]llm" 2>/dev/null
-    pkill -9 -f "[p]rime_rl" 2>/dev/null
-    # Also match prctl-set process names (kernel comm) like "vllm::router"
-    # which pkill -f does not see because -f only matches the cmdline.
-    pkill -9 "vllm" 2>/dev/null
-    pkill -9 "vllm::.*" 2>/dev/null
-    # Mooncake store (master + client) left over from a prior offload run. -x matches
-    # the exact process name, so it never hits the worktree path (e.g. mooncake-baby).
-    pkill -9 -x mooncake_master 2>/dev/null
-    pkill -9 -x mooncake_client 2>/dev/null
-    sleep 2
-    rm -rf /dev/shm/vllm-* /dev/shm/vllm_* /tmp/vllm-* /tmp/vllm_* /tmp/torch-* /tmp/torchelastic_* 2>/dev/null
-    procs=$(ps -eo comm,args | grep -E "python|torchrun|vllm|vllm::|mooncake_|[e]pp |envoy|pd-sidecar" | grep -v grep | wc -l)
-    gpu=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk "{s+=\$1} END {print s}")
-    echo "[node-cleanup] $(hostname) procs=$procs gpu_mem=${gpu}MiB"
-CLEANUP_SH
 
 # Run inference
 # --kill-on-bad-exit=1 propagates a non-zero exit on any node to all other
 # tasks so a crashed router/engine terminates the SLURM job instead of leaving
 # the surviving ranks holding nodes.
-srun --kill-on-bad-exit=1 bash -c '
+srun --kill-on-bad-exit=1 bash -c {% filter shell_quote %}
     # pipefail ensures `cmd | tee log` propagates `cmd` failures, and the
     # wait/cleanup block at the end of this script surfaces background
     # process crashes (router) as task failures.
     set -o pipefail
 
-    cd $PROJECT_DIR
-    [ -f .env ] && source .env
-    source .venv/bin/activate
+{% if is_disaggregated %}
+    # Interface names from the submitting host may refer to different devices here.
+    unset GLOO_SOCKET_IFNAME UCX_NET_DEVICES
+{% endif %}
+{% include "_activate.sh.j2" %}
 
     # Infiniband setup
     IB_HCA=$(ibv_devinfo 2>/dev/null | sed -n -e "/hca_id/p" -e "/link_layer:/p" | grep -B1 InfiniBand | grep hca_id | sed -e "s/^hca_id://g" | tr -d "[[:blank:]]" | paste -sd,)
@@ -189,11 +153,13 @@ srun --kill-on-bad-exit=1 bash -c '
     LOCAL_IP=$(hostname -I | awk "{print \$1}")
     # Inference env vars: launcher defaults + [inference.env_vars]
 {%- for key, value in inference_env_vars.items() %}
-    export {{ key }}="{{ value }}"
+    export {{ key | shell_assignment(value) }}
 {%- endfor %}
 
+{% if is_disaggregated or is_multi_node %}
 {% include '_launch_rank.sh.j2' %}
 {% include '_launch_router.sh.j2' %}
+{% endif %}
 {%- if kv_offload %}
     ulimit -l unlimited
 {%- endif %}
@@ -202,34 +168,13 @@ srun --kill-on-bad-exit=1 bash -c '
 {%- endif %}
 
 {% if is_disaggregated -%}
-    # NVSHMEM libs for DeepEP — ensure the rpath target exists on all nodes
-    if [ ! -d /tmp/deepep_build/nvshmem/lib ] && [ -d "$OUTPUT_DIR/nvshmem/lib" ]; then
-        mkdir -p /tmp/deepep_build/nvshmem
-        ln -sfn "$OUTPUT_DIR/nvshmem/lib" /tmp/deepep_build/nvshmem/lib
+    # The DeepEP extension loads libnvshmem_host by SONAME. Keep staged libraries local to this job.
+    if [ -d "$OUTPUT_DIR/nvshmem/lib" ]; then
+        export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$OUTPUT_DIR/nvshmem/lib"
     fi
 
     # Reconstruct hostnames array
     read -ra HOSTNAMES <<< "$HOSTNAMES_STR"
-    # Bind gloo to the interface that owns LOCAL_IP (the rendezvous IP) — NIC
-    # names vary across clusters (bond0, eth0, ...). If the lookup fails, leave
-    # GLOO_SOCKET_IFNAME unset so gloo falls back to its own detection.
-    GLOO_IFNAME=$(ip -o -4 addr show to "$LOCAL_IP" 2>/dev/null | awk "{print \$2; exit}")
-    if [ -n "$GLOO_IFNAME" ]; then export GLOO_SOCKET_IFNAME=$GLOO_IFNAME; fi
-    # Enumerate RDMA NICs for UCX/NIXL from sysfs (ibv_devices is not on the job
-    # PATH). Prefer InfiniBand ports and fall back to RoCE: "all" would also pick
-    # up non-functional devices (e.g. an Ethernet bond UCX cannot open), which
-    # fails NIXL backend creation. Hosts without RDMA devices keep "all" (TCP).
-    rdma_ports() {
-        for port in /sys/class/infiniband/*/ports/*; do
-            [ "$(cat "$port/link_layer" 2>/dev/null)" = "$1" ] || continue
-            grep -q ACTIVE "$port/state" 2>/dev/null || continue
-            dev=${port%/ports/*}
-            echo "$(basename "$dev"):$(basename "$port")"
-        done | paste -sd,
-    }
-    UCX_NET_DEVICES=$(rdma_ports InfiniBand)
-    [ -n "$UCX_NET_DEVICES" ] || UCX_NET_DEVICES=$(rdma_ports Ethernet)
-    export UCX_NET_DEVICES=${UCX_NET_DEVICES:-all}
     export LD_LIBRARY_PATH="$PROJECT_DIR/third_party/ucx/lib:$PROJECT_DIR/third_party/ucx/lib/ucx:${LD_LIBRARY_PATH:-}"
 
     export VLLM_NIXL_SIDE_CHANNEL_HOST=$LOCAL_IP
@@ -238,10 +183,9 @@ srun --kill-on-bad-exit=1 bash -c '
     # The kv_transfer_config (NIXL transfer + any KV offload connector) is built in
     # InferenceConfig.to_vllm() from the per-node config, so it is no longer assembled here.
 
-    DECODE_COMPILE_CFG='"'"'{"cudagraph_mode":"FULL_DECODE_ONLY"}'"'"'
 
     DP_PER_NODE={{ dp_per_node }}
-    TP=$((GPUS_PER_NODE / DP_PER_NODE))
+    TP={{ inference_tp }}
 
     # Determine outer replica (P/D pair) and role
     REPLICA_IDX=$((INFER_NODE_RANK / NODES_PER_REPLICA))
@@ -258,12 +202,11 @@ srun --kill-on-bad-exit=1 bash -c '
         HEAD_HOST="${HOSTNAMES[$((REPLICA_BASE + SUB_REPLICA * NODES_PER_PREFILL_REPLICA))]}"
 
 {% for key, value in prefill_env_vars.items() %}
-        export {{ key }}="{{ value }}"
+        export {{ key | shell_assignment(value) }}
 {% endfor %}
-        ROLE_EXTRA="\"all2all_backend\": \"deepep_high_throughput\"{{ prefill_vllm_extra_json }}"
+        ROLE_EXTRA={{ prefill_options | shell_quote }}
     else
         # ── Decode node ──
-        export UCX_NET_DEVICES=mlx5_0:1
         ROLE="decode"
         RANK_IN_DECODE=$((RANK_IN_REPLICA - NUM_PREFILL_NODES))
         SUB_REPLICA=$((RANK_IN_DECODE / NODES_PER_DECODE_REPLICA))
@@ -273,13 +216,14 @@ srun --kill-on-bad-exit=1 bash -c '
         HEAD_HOST="${HOSTNAMES[$((REPLICA_BASE + NUM_PREFILL_NODES + SUB_REPLICA * NODES_PER_DECODE_REPLICA))]}"
 
 {% for key, value in decode_env_vars.items() %}
-        export {{ key }}="{{ value }}"
+        export {{ key | shell_assignment(value) }}
 {% endfor %}
-        ROLE_EXTRA="\"all2all_backend\": \"deepep_low_latency\", \"compilation_config\": $DECODE_COMPILE_CFG{{ decode_vllm_extra_json }}"
+        ROLE_EXTRA={{ decode_options | shell_quote }}
     fi
+{% include '_pd_network.sh.j2' %}
 
     echo "NODE_RANK=$INFER_NODE_RANK ROLE=$ROLE REPLICA=$REPLICA_IDX SUB_REPLICA=$SUB_REPLICA ROLE_RANK=$ROLE_RANK DP=$DP PORT=$PORT LOCAL_IP=$LOCAL_IP" \
-        | tee $OUTPUT_DIR/logs/inference/node_${INFER_NODE_RANK}.log
+        | tee "$OUTPUT_DIR/logs/inference/node_${INFER_NODE_RANK}.log"
 
     # Start the router on the first prefill node of each replica (external LB across per-rank endpoints)
     if [ "$RANK_IN_REPLICA" -eq 0 ]; then
@@ -314,16 +258,16 @@ srun --kill-on-bad-exit=1 bash -c '
     if [ "$ROLE_RANK" -eq 0 ]; then DP_ADDR=$LOCAL_IP; else DP_ADDR=$HEAD_HOST; fi
     for k in $(seq 0 $((DP_PER_NODE - 1))); do
         GLOBAL_RANK=$((ROLE_RANK * DP_PER_NODE + k))
-        RANK_GPUS=$(seq -s, $((k * TP)) $((k * TP + TP - 1)))
+        RANK_GPUS=$(seq $((k * TP)) $((k * TP + TP - 1)) | paste -sd, -)
         RANK_EXTRA="{\"data_parallel_address\": \"$DP_ADDR\", \"data_parallel_rank\": $GLOBAL_RANK, $ROLE_EXTRA}"
         launch_inference_rank "$((PORT + k))" "$RANK_GPUS" "$DP" "$RPC_PORT" "$RANK_EXTRA" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
     done
-{%- elif num_nodes > 1 %}
+{%- elif is_multi_node %}
     echo "INFER_NODE_RANK=${INFER_NODE_RANK}, LOCAL_IP=${LOCAL_IP}" \
-        | tee $OUTPUT_DIR/logs/inference/node_${INFER_NODE_RANK}.log
+        | tee "$OUTPUT_DIR/logs/inference/node_${INFER_NODE_RANK}.log"
 
     DP_PER_NODE={{ dp_per_node }}
-    TP=$((GPUS_PER_NODE / DP_PER_NODE))
+    TP={{ inference_tp }}
     EP={{ "1" if enable_expert_parallel else "0" }}
 
     # Start the router on node 0 (balances across per-rank endpoints — no intra-node DP header)
@@ -335,7 +279,7 @@ srun --kill-on-bad-exit=1 bash -c '
     # each pinned to its TP slice of GPUs. Each node is an independent replica, so any MoE EP
     # group is node-local (rendezvous on LOCAL_IP); dense models run independent engines.
     for ((d=0; d<DP_PER_NODE; d++)); do
-        RANK_GPUS=$(seq -s, $((d * TP)) $((d * TP + TP - 1)))
+        RANK_GPUS=$(seq $((d * TP)) $((d * TP + TP - 1)) | paste -sd, -)
         RANK_LOG=$(rank_log "$INFER_NODE_RANK" "$d")
         if [ "$EP" -eq 1 ]; then
             RANK_EXTRA="{\"data_parallel_rank\": $d, \"data_parallel_address\": \"$LOCAL_IP\"}"
@@ -345,11 +289,11 @@ srun --kill-on-bad-exit=1 bash -c '
         fi
     done
 {%- else %}
-    echo "INFER_NODE_RANK=${INFER_NODE_RANK}, LOCAL_IP=${LOCAL_IP}" | tee $OUTPUT_DIR/logs/inference/node_${INFER_NODE_RANK}.log
+    echo "INFER_NODE_RANK=${INFER_NODE_RANK}, LOCAL_IP=${LOCAL_IP}" | tee "$OUTPUT_DIR/logs/inference/node_${INFER_NODE_RANK}.log"
 
-    uv run inference \
-        @ $CONFIG_PATH \
-        2>&1 | tee -a $OUTPUT_DIR/logs/inference/node_${INFER_NODE_RANK}.log &
+    uv run --project "$PROJECT_DIR" inference \
+        @ "$CONFIG_PATH" \
+        2>&1 | tee -a "$OUTPUT_DIR/logs/inference/node_${INFER_NODE_RANK}.log" &
 {%- endif %}
 
 # Wait for the first background job to exit and propagate its exit code. This
@@ -363,4 +307,4 @@ for pid in $(jobs -p); do
     kill -TERM $pid 2>/dev/null || true
 done
 exit $EXIT_CODE
-'
+{% endfilter %}

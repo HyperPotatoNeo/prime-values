@@ -1,9 +1,12 @@
 # Algorithms
 
-This page covers the math and the configurable algorithmic components: the algorithm abstraction and its algorithms, how off-policy training works, the loss components and advantage functions, how to plug in your own, the filters applied between rollout and training, and how multi-turn rollouts get merged into training samples.
+Choose the training signal with `orchestrator.algo.type`. With GRPO, the policy samples several answers to a prompt and learns from their relative rewards. With hard distillation, a frozen teacher generates answers and the policy learns to predict those tokens. The same trainer handles both. The orchestrator tells it which loss and weight to apply to each token.
+
+Start with [the algorithm table](#the-algorithms) to choose a method. For group rewards, follow the [worked advantage example](#default-advantage) through the [default policy loss](#default-rl-loss). For training from a teacher, see [reference scoring](#reference-scoring).
 
 ## Table of Contents
 
+- [Duel RL](#duel-rl)
 - [The Algorithm Abstraction](#the-algorithm-abstraction)
   - [Model References](#model-references)
   - [The Algorithms](#the-algorithms)
@@ -14,6 +17,8 @@ This page covers the math and the configurable algorithmic components: the algor
 - [Loss](#loss)
   - [Loss Components](#loss-components)
   - [Default RL Loss](#default-rl-loss)
+  - [REINFORCE and EMA KL](#reinforce-and-ema-kl)
+  - [Score centering and Sampler Replay](#score-centering-and-sampler-replay)
   - [Custom Loss](#custom-loss)
 - [Advantage](#advantage)
   - [Default Advantage](#default-advantage)
@@ -26,18 +31,22 @@ This page covers the math and the configurable algorithmic components: the algor
   - [Renderers](#renderers)
   - [Discontinuous Trajectories](#discontinuous-trajectories)
 
+## Duel RL
+
+In `duel_rl`, one policy plays several roles. In the default proposer-first protocol a Proposer submits an answer, an Adversary challenges it and an Ally defends it. Each role receives credit from its own resolved verdicts. The same policy can also learn to judge from sparse grades on the original answer. [Duel credit and loss](duel-rl.md#credit-and-loss) · [Training the shared weak judge](duel-rl.md#training-the-shared-weak-judge) · [Nemotron preset](../tasks/nemotron/README.md)
+
 ## The Algorithm Abstraction
 
-A training algorithm in `prime-rl` is configured under `[orchestrator.algo]`, where **`type` names the algorithm** (`grpo`, `opd`, `sft`, …) and the class defaults are its vetted setting. It has two parts:
+Set the default algorithm in `[orchestrator.algo]`. An environment can override it. Two settings determine what the trainer sees.
 
-1. **Sampling** (`algo.sampling`) — how train rollouts are produced: which model generates them. `source` is a [model reference](#model-references): `"policy"` (the live policy, the default) or an inline frozen hosted model. Group sizing stays on the env config (`group_size`).
-2. **The per-token training signal** — credit assignment and loss routing, fused; the algorithm's own parameters sit directly on `algo`. One mapping from a finalized rollout to per-token *(loss component, weight)* pairs — the credit a token gets and the loss that consumes it are two coordinates of the same output. Group-relative algorithms compute credit on the orchestrator and ship per-token advantage streams; reference-KL algorithms query a reference model at batch-ship time (bounded concurrency) and ship its prefill logprobs for the trainer to evaluate against the live policy. The `type` determines which loss component consumes the action tokens (`rl` / `ce` / `ref_kl`) and what happens to env-provided observation tokens in multi-turn rollouts (masked out by default; `echo` trains on them with weighted CE).
+1. **Who samples.** The default `sampling.source = "policy"` uses the current serving policy. Hard distillation uses an externally hosted frozen model. The environment's `group_size` sets the number of rollouts per prompt.
+2. **Which tokens train.** The algorithm assigns action tokens to policy gradient (`rl`), cross-entropy (`ce`) or reference-model distillation (`ref_kl`). It can also assign observation tokens to a loss. For example, ECHO uses reward-based credit for actions and CE for selected tool replies.
 
-The trainer is algorithm-blind: the loss is a sum of three components (rl, ce, ref_kl), each normalized by its own global token count; per-token streams ship on the wire (the `rl_weights` / `ce_weights` / `ref_kl_weights` component weights plus the `advantages` stream on each training sample) and the trainer just executes them. Adding an algorithm never touches the dispatcher, packer, or trainer hot path.
+The orchestrator sends the per-token advantages, weights and any reference scores with each training sample. The trainer sums the component losses and normalizes each by its own global token count. [Loss components](#loss-components)
 
 ### Model References
 
-`prime-rl` hosts exactly one model: the trainable policy (`[orchestrator.model]`). Every other model an algorithm uses is an external OpenAI-compatible endpoint, declared *inline on the component that uses it*. A model reference is either the string `"policy"` (the live policy) or a frozen hosted model (`name` + `base_url`):
+An algorithm can sample or score with the live policy (`"policy"`) or use a frozen model hosted at an OpenAI-compatible endpoint. Declare a frozen model where the algorithm uses it. An OPD teacher looks like this.
 
 ```toml
 [orchestrator.algo]
@@ -48,15 +57,17 @@ name = "Qwen/Qwen3-32B"
 base_url = ["http://localhost:8001/v1"]
 ```
 
-Model *roles* are algorithm-local vocabulary — each algorithm names its reference on the field where the model is actually used, and there is no shared `teacher` slot. `opd` declares a `teacher` field (the frozen model whose reverse KL the policy distills toward); `sft`'s teacher *is* its `sampling.source` (the frozen model it imitates); `opsd` self-distills against the live policy and names no model at all. No role exists outside the algorithm that declares it: the dispatcher, sink, and trainer branch on liveness alone, never on what an algorithm calls a model.
+For `opd`, `teacher` scores the policy's sampled tokens. For `sft`, `sampling.source` generates the examples the policy imitates. In `opsd`, the live policy scores its own actions with an expert demonstration in context. A trainer-managed EMA reference has a separate configuration under `trainer.loss.ema_kl`. [EMA placement](ema-placement.md)
 
-So for `opd` set `[orchestrator.algo.teacher]`; for `sft` set `[orchestrator.algo.sampling.source]`; `opsd` needs neither. `opd`'s teacher must be a frozen endpoint — it is typed `FrozenModelConfig`, so `"policy"` isn't representable (the KL would be identically zero); `opsd`'s teacher *is* the live policy by definition (self-distillation conditioned on a demonstration), so it exposes no reference to configure.
+The model reference controls versioning. Rollouts sampled from `"policy"` carry sampling log probabilities for importance ratios and become off-policy as the weights change. Their prefix cache is keyed by policy version. Frozen models keep a stable cache because their weights stay fixed. Supply a `base_url` for each externally hosted frozen model. Each environment’s algorithm builds a client pool for the endpoints it declares.
 
-Liveness is a property of the reference, not of any role: rollouts sampled from `"policy"` get version-salted prefix caches, carry sampling logprobs for importance ratios, and age off-policy as weights update; rollouts and scores from frozen models get a stable prefix cache and never go stale. Frozen models are externally hosted (`base_url` is required) — `prime-rl` never launches or updates them, and each env's algorithm builds its own client pool to the endpoints it declares.
+Startup rejects a frozen reference that uses the live policy's mutable model name at one of its known serving endpoints. A multiplexed endpoint can serve a distinct frozen model name, and a separate direct endpoint can serve a frozen copy under the policy's model name. Give the frozen deployment a distinct served name if either pool uses a configured DNS router. OPD uses static teacher endpoints.
+
+For direct routes that share the policy's model name, Proximax checks the selected address before sending an SFT episode or an OPD scoring request. The built-in pools watch that address through the response, including SDK retries. A policy worker joining elsewhere leaves the request running. If the policy briefly claims and releases the frozen address, SFT discards the affected attempt and OPD retries within its scoring deadline. An overlap still present at a route check stops the run. These checks see the addresses the policy pool has discovered. The external service owns DNS aliases and proxy routing and must keep the declared weights frozen.
 
 ### The Algorithms
 
-The `algo.type` names the algorithm, and each type's class defaults are its vetted setting — picking a type with no other keys IS the algorithm:
+GRPO is the default. Set `type` explicitly when comparing methods. Distillation with a frozen model also requires its endpoint.
 
 ```toml
 [orchestrator.algo]
@@ -66,7 +77,8 @@ type = "grpo"  # the default
 | `type` | Sampling | Loss | What it is |
 |---|---|---|---|
 | `grpo` | policy | `rl` on actions | Standard group-relative RL. |
-| `max_rl` | policy | `rl` on actions | MaxRL ([arXiv:2602.02710](https://arxiv.org/abs/2602.02710)): GRPO's centered reward normalized by the group **mean** instead of the standard deviation — the gradient is unbiased for the order-`group_size` truncation of the maximum-likelihood objective, upweighting hard examples like `1/p`. |
+| `max_rl` | policy | `rl` on actions | Divide each centered reward by the group's mean reward. A success earns more credit on prompts with a low pass rate. [MaxRL](https://arxiv.org/abs/2602.02710) |
+| `duel_rl` | policy | `rl` on eligible role actions | Group-relative or learned credit for the Proposer and debate roles. [Duel RL](duel-rl.md#credit-and-loss) |
 | `opd` | policy | `ref_kl` on actions | On-policy distillation ([Thinking Machines](https://thinkingmachines.ai/blog/on-policy-distillation/)): the policy samples, per-token reverse KL against a reference model as the gradient signal. Needs a `teacher`. |
 | `sft` | *(the teacher)* | `ce` on actions | Hard distillation: a frozen model generates rollouts, the policy trains with CE on its tokens. Needs a frozen `sampling.source` (the teacher it samples from). |
 | `opsd` | policy | `ref_kl` on actions | SDFT ([arXiv:2601.19897](https://arxiv.org/abs/2601.19897)): the model is its own reference, conditioned on an expert demonstration. The teacher *is* the live policy (the paper's setting, no extra deployment) — no model to configure. |
@@ -74,7 +86,7 @@ type = "grpo"  # the default
 
 ### Customizing Components
 
-Every key beyond `type` is visibly your own assembly — there is no preset layer to diverge from. The vetted setting is the class defaults; what you set is what runs:
+Algorithm-specific parameters live in the same table. For ECHO, supplying any role replaces the default role table. Here tool replies receive five times the CE weight of user feedback.
 
 ```toml
 # echo on tool AND user feedback tokens, each at its own weight.
@@ -101,63 +113,62 @@ kwargs = { patterns = ["WARNING"] }
 
 ```python
 # my_module.py — sees the raw rollout (message text, sampling logprobs);
-# returns one keep-mask per trainable branch, spanning that branch's
-# token_ids. False = never echo-trained.
+# Return one mask per physical branch, spanning its token_ids. False excludes a token.
+# Existing action-branch-only filters retain their original branch coverage.
 def drop_warnings(rollout, *, patterns: list[str]) -> list[list[bool]]: ...
 ```
 
-Component compatibility is validated at config time: frozen-model sampling can only feed the `ce` loss component — the `rl` and `ref_kl` components need the live policy's own sampling logprobs for importance ratios — `opd` pointed at `"policy"` is rejected as degenerate (zero KL), `sft` without a frozen source is rejected (CE on the policy's own tokens is not a distillation target). A group-relative algorithm with `group_size = 1` produces all-zero advantages; the resulting empty batch is caught at runtime (the orchestrator warns and aborts after repeated zero-trainable batches), not at config time.
+Config validation requires a frozen teacher for `opd` and a frozen sampling source for `sft`. Frozen-model sampling feeds the `ce` loss component. The `rl` and `ref_kl` components require the live policy’s sampling log probabilities for their importance ratios. With group-mean GRPO or ordinary MaxRL, a singleton has zero advantage. An all-zero group with the default filters produces no policy-gradient update. Value-backed credit and ECHO observation supervision can still provide a signal on a singleton.
+
+Trainable episodes must name the model and client chosen at dispatch. Each sampled action from an RL or reference-KL run carries its call's finite, positive temperature. The learner uses that temperature to score the corresponding target token. Hard-label SFT uses unit temperature for the student's cross-entropy, including when the frozen teacher decodes greedily. The sampling and learner tokenizers must agree on physical token IDs. SFT and OPD also require matching token IDs, added tokens, special roles and decoder semantics across teacher and student. Set the frozen endpoint's `tokenizer_name` when its served name is an alias.
+
+On a uniform-reward ECHO group, an enforcing zero-advantage filter excludes the action tokens from the RL loss and its denominator. Observation tokens with nonzero CE weights still train. Each observation token shared by forked branches receives CE weight once, in the first branch whose filter selects it. A terminal tool reply can contribute observation targets even when a sibling already owns every preceding action. These additional rows carry zero action targets and do not participate in critic credit. Groups with neither signal follow the usual zero-advantage filtering behavior.
+
 
 ### Per-Env Algorithms
 
-Both components resolve per environment. Each env inherits `[orchestrator.algo]` unless it sets its own, so a single run can mix algorithms across envs — e.g. GRPO on math, ECHO on a terminal env:
+Each training environment inherits the global algorithm unless it sets an `algo` of its own. For example, in a run with GRPO as the default, this native reverse-text entry switches to MaxRL. Other environments in the same run keep GRPO.
 
 ```toml
 [orchestrator.algo]
 type = "grpo"
 
 [[orchestrator.train.env]]
-id = "math-env"     # inherits grpo
-
-[[orchestrator.train.env]]
-id = "terminal-env"
-algo = { type = "echo" }   # this env runs its own algorithm
+name = "reverse_text"
+group_size = 8
+env.taskset = { id = "reverse-text" }
+env.agent = { harness = { id = "null" }, runtime = { type = "subprocess" } }
+algo = { type = "max_rl" }
 ```
+
+A group size of eight gives the algorithm eight sibling rewards to compare. [Native environment settings](configuration.md#environments-orchestratortrainenv)
 
 ### The Algorithm Classes
 
-At runtime, each env's resolved config builds two objects: a `Sampler` (`prime_rl.orchestrator.sampler`) from the `sampling` component — the pool rollouts are generated from, and the home of future sampling strategies like replay buffers or branching — and one of the named algorithm classes in `prime_rl.orchestrator.algo` (one module per algorithm: `algo/grpo.py`, `algo/opd.py`, …) from the algorithm config. Algorithm dispatch is keyed on `algo.type` — it names the algorithm, and each config class's defaults are its vetted parameterization:
+The orchestrator builds a sampler and a scoring algorithm for each environment. The sampler selects the generation endpoint. The algorithm has two opportunities to attach a training signal to the recorded tokens.
 
-| `algo.type` | Class | hook(s) — stage |
+| `algo.type` | Class | Where credit is assigned |
 |---|---|---|
-| `grpo` | `GRPOAlgorithm` | `score_group`: group-norm credit (optional length penalty) |
-| `echo` | `EchoAlgorithm` | `score_rollout`: weighted ce on observation tokens; `score_group`: group-norm credit (inherited) |
+| `grpo` | `GRPOAlgorithm` | Applies the configured group, value or TETHER baseline in `score_group`. |
+| `echo` | `EchoAlgorithm` | Assigns CE weights to selected observations in `score_rollout` and inherits GRPO's action credit in `score_group`. |
 | `max_rl` | `MaxRLAlgorithm` | `score_group`: mean-normalized group credit |
+| `duel_rl` | `DuelRLAlgorithm` | Assigns credit by speaker and resolved verdict in `score_group`. [Role credit](duel-rl.md#credit-and-loss) |
 | `opd` | `OPDAlgorithm` | `score_rollout`: own-context prefill under the teacher |
 | `opsd` | `OPSDAlgorithm` | `score_rollout`: demo-conditioned prefill under the live policy |
-| `sft` | `SFTDistillAlgorithm` | `score_group`: group-norm credit (feeds filters) |
+| `sft` | `SFTDistillAlgorithm` | Routes sampled teacher tokens to CE. Leaves advantages unset. |
 
-Each class owns its hooks outright — reading one top to bottom reads the algorithm, and everything on the class is an override point. The two hooks are one scope-and-timing ladder — the wider scope is unlocked by a later barrier, so the two axes coincide. Each is handed the `Rollout` directly — the env's typed trace (`reward`, `nodes`, `num_turns`, ...) with `samples` attached, plus `assign_advantages` to write credit:
+- `async score_rollout(rollout)` runs as a tokenized rollout arrives. ECHO attaches observation weights here. OPD and OPSD can query their reference and attach token scores while sibling rollouts are still running.
+- `async score_group(group)` runs when the cohort is complete, before filtering. GRPO and MaxRL compare sibling rewards here. A custom group hook can await a judge that needs the entire cohort.
 
-- `async score_rollout(rollout)` — one rollout, **on arrival** (as it's tokenized, before its group is complete): rollout-local credit (`rollout.assign_advantages(...)`, scalar broadcast or per-token), observation ce weights, **or** model I/O — query a reference pool (e.g. `self.teacher_pool`, connected in `setup()` via `self.connect(...)`, or the live `self.policy_pool` for opsd) and attach per-token results (e.g. teacher logprobs) with bounded concurrency. No siblings. `echo` weights observation tokens here, identifying env-provided observation nodes by their non-sampled status and source step role attribution, applying the optional user filter, and writing the `ce_weights` stream. Model I/O runs *before* the pre-batch filters, so it pays compute on rollouts that may then be filtered out.
-- `score_group(group)` — the cohort, **before filtering** (filters read the streams), synchronous: group-relative credit (GRPO/MaxRL baselines). `group` is a list of `Rollout`.
-
-The pipeline drives the hooks through two non-virtual methods it never looks inside: `algorithm.finalize_rollout(rollout)` per arrival (rollout-local scoring + reference I/O) and `algorithm.finalize_group(rollouts)` per group (scoring + wire stamping; after this the records are frozen — groups die at stamping). Sample construction (interleaving) is pure pipeline — observation-token provenance is available through structural attribution (`node.sampled`, `node.is_content`) for any algorithm that trains on env-provided tokens.
-
-Class-level declarations state what the algorithm needs: which loss component its action tokens feed (`action_loss_type`). Every class is constructed with its algorithm config plus the one host-owned resource it can't rebuild — the live policy pool (`self.policy_pool`). Everything else an algorithm needs it builds from its own config in `setup()`: `opd` connects its frozen `teacher`; `opsd` builds the renderer for its demonstration hint (tokenizer is always the live policy's — self-distillation has no separate model). The pipeline only ever calls the two `finalize_*` methods — writing your own algorithm is subclassing `Algorithm` and overriding the hooks its signal needs (see [Authoring an Algorithm](#authoring-an-algorithm)). Shared rollout-credit math (group baselines and GAE) lives as plain functions in `prime_rl.orchestrator.algo.advantage`.
+`Algorithm.finalize_rollout` and `finalize_group` call these hooks and prepare the records for training. An algorithm declares the action loss in `action_loss_type` and opens any frozen model connections in `setup()`. Both hooks receive the rollout's recorded trace and training samples. Scoring before a filter means even a subsequently excluded rollout can incur model calls. [Algorithm lifecycle](../src/prime_rl/orchestrator/algo/base.py)
 
 ## Async / Off-Policy Training
 
-`prime-rl` is asynchronous by default. The trainer and inference always run one step overlapped: while the trainer is producing $\pi_n$ from rollouts at step $n$, inference is already generating the rollouts for step $n+1$ using $\pi_{n-1}$. With matched trainer and inference step times this produces fully-overlapped pipeline parallelism — neither side ever idles.
+Inference can generate new rollouts while the trainer updates the policy on an earlier batch. A rollout records the probabilities from the policy that actually sampled its tokens. The trainer scores the same tokens with its current weights and uses both scores in the policy loss.
 
-![Async pipeline: trainer step n produces $\theta_n$, inference at step n samples with $\theta_{n-1}$](assets/async-pipeline.png)
+![Trainer and inference overlapping across updates](assets/async-pipeline.png)
 
-At step $n = 1, 2, 3, \dots$:
-
-- **Trainer** produces policy $\pi_n$ with weights $\theta_n$ from rollouts $(x_n, y_n)$.
-- **Inference** produces rollouts $(x_n, y_n)$ from policy $\pi_{\max(0,\,n-1)}$.
-
-Step indices are 1-indexed; policy versions are 0-indexed, with $\pi_0$ the base model. At step 1 inference samples from $\pi_0$.
+The diagram illustrates a possible schedule. Policy version 0 is the initial model and optimizer steps start at 1. In practice, requests may span weight publications. The orchestrator pauses new dispatch when the number of shipped batches exceeds the live policy version by more than one. For each pending publication it also ages live-policy training requests and cancels outstanding members of groups past `max_off_policy_steps`. Frozen-source requests keep their original sampler. [Dispatch gate](../src/prime_rl/orchestrator/orchestrator.py) · [In-flight requests](../src/prime_rl/orchestrator/dispatcher.py)
 
 ## Loss
 
@@ -169,47 +180,212 @@ $$
 \mathcal{L} = \frac{\sum \mathcal{L}_{rl}}{N_{rl}} + \frac{\sum \mathcal{L}_{ce}}{N_{ce}} + \frac{\sum \mathcal{L}_{ref\_kl}}{N_{ref\_kl}}
 $$
 
-- `rl` — the configured RL loss (`[trainer.loss]`): DPPO + KL by default, or a [custom loss](#custom-loss). Fed by the group-relative algorithms (`grpo`, `max_rl`, and `echo`'s action tokens).
+- `rl` takes action credit from GRPO, MaxRL, Duel RL and ECHO. The trainer defaults to DPPO with a squared-log-ratio penalty. Other choices include IPO, REINFORCE, Sampler Replay and a [custom loss](#custom-loss).
 - `ce` — masked NLL. Used for frozen-model tokens (`sft`) and env-observation tokens (`echo`).
-- `ref_kl` — the per-token reverse KL to a reference model ($\log \pi_{\text{ref}} - \log \pi$) as the policy-gradient signal, importance-ratio corrected with a one-sided trust region (`opd`, `opsd`). Requires `ref_logprobs` from a [reference scoring](#reference-scoring); the scoring model must be a vLLM server (it's the only one that exposes `prompt_logprobs`).
+- `ref_kl` uses the sampled token's signed log-probability difference ($\log \pi_{\text{ref}}-\log \pi$) as a detached policy-gradient signal for reverse-KL distillation. OPD and OPSD supply `ref_logprobs` by rescoring the submitted token IDs. A one-sided probability gate applies to the ratio-weighted gradient term, and a squared-log-ratio penalty applies to every member token. [Reference scoring](#reference-scoring) · [Trainer implementation](../src/prime_rl/trainer/rl/loss.py)
 
-The orchestrator stamps each sample's component membership as per-token weight streams (`rl_weights` / `ce_weights` / `ref_kl_weights` on the wire): a weight scales that component's per-token loss, `0.0` leaves the token out of the component entirely (mask *and* denominator), and components may overlap on the same token — their gradients sum. Each $N$ is the global (all-reduced) count of that component's member tokens, so the components don't dilute each other: adding echo observation tokens never changes the rl term's effective per-token learning rate, and an sft env packed next to a GRPO env doesn't soften its gradient. Tokens of different components pack freely into the same micro batch, and a plain GRPO run ships no weight streams at all (absent streams mean rl weight 1.0 on every trainable token — the unchanged hot path). Advantages always ship per token (`advantages` on the wire), assigned as per-token streams from the start — uniform group credit is broadcast over completion tokens at assignment; algorithms with no rl credit (opd, opsd) ship none.
+Read `rl_weights`, `ce_weights` and `ref_kl_weights` independently. A nonzero weight scales the token's loss in that component. A zero excludes it from both the numerator and the token count. If a token belongs to two components, their gradients add. Each $N$ counts its own eligible tokens across ranks, so adding tool replies to ECHO's cross-entropy loss leaves the RL denominator unchanged.
+
+Ordinary GRPO can omit all three weight streams. The trainer then assigns unit RL weight to each token selected by the action mask. For algorithms that supply policy credit, the `advantages` stream contains per-token values. Group-based credit repeats a rollout's advantage across its eligible actions. OPD and OPSD supply reference scores and omit advantages. [Component routing and loss](../src/prime_rl/trainer/rl/loss.py) · [Global token counts](../src/prime_rl/trainer/rl/normalization.py)
 
 ### Default RL Loss
 
-The default RL loss is a DPPO policy-gradient term combined with a KL regularizer similar to Kimi-K2.5. For each prompt $x_j$ we sample a group of $G$ rollouts $\{y_i\}_{i=1}^G$, score them to get $s_i$, then optimize:
+With EMA KL off (the default), the RL loss combines a DPPO policy-gradient term with a squared-log-ratio penalty against the sampler. Let $M$ contain the RL member tokens: tokens selected by `loss_mask` whose RL weight $w_t$ is nonzero. An absent weight stream means $w_t=1$. Define $N_{rl}=\max(1, |M|_{\mathrm{global}})$, the all-reduced member count, and
 
 $$
-\mathcal{L}(\theta) = -\,\mathcal{J}_{\text{PG}}(\theta) \;+\; \tau_{KL}\,\mathcal{L}_{KL}(\theta)
+\ell_t=\log\pi_t-\log\mu_t, \qquad \Delta p_t=\pi_t-\mu_t,
 $$
 
-where the policy-gradient term is
+where $\mu_t$ is the recorded sampling probability and $\pi_t$ is the current trainer probability of the same token. The advantage-sign-dependent gate is
 
 $$
-\mathcal{J}_{\text{PG}}(\theta)
-= \frac{1}{\sum_{j,i} |y_i^{(j)}|}
-\sum_{j,i,t}
-\min\!\left(\frac{\pi(y_{i,t}^{(j)}\mid x_j, y_{i,<t}^{(j)})}{\mu(y_{i,t}^{(j)}\mid x_j, y_{i,<t}^{(j)})}, \delta\right) \hat{A}^{(j)}_{i,t}
+k_t=1-\mathbf{1}\!\left[
+(\hat A_t>0\ \land\ \Delta p_t>h)
+\ \lor\ (\hat A_t\leq0\ \land\ \Delta p_t<-l)
+\right].
 $$
 
-and the KL regularizer penalizes drift between trainer and inference policies via the squared log importance ratio:
+Here $h$ is `dppo_mask_high` and $l$ is `dppo_mask_low`. The RL component is
 
 $$
-\mathcal{L}_{KL}(\theta) = \frac{1}{\sum_{j,i} |y_i^{(j)}|}
-\sum_{j,i,t} \log^2\!\left(\frac{\pi(y_{i,t}^{(j)}\mid x_j, y_{i,<t}^{(j)})}{\mu(y_{i,t}^{(j)}\mid x_j, y_{i,<t}^{(j)})}\right).
+\mathcal{L}_{rl}(\theta)
+=\frac{1}{N_{rl}}\sum_{t\in M}w_t\left[
+-\tau_A k_t\hat A_t\exp(\ell_t)+\tau_{KL}\ell_t^2
+\right].
 $$
 
-$\mu$ is the policy that generated the rollout (inference), $\pi$ is the current policy (trainer), $\hat{A}_{i,t}$ is the token-level advantage, $\delta$ is the importance-sampling clipping ratio, and $\tau_{KL}$ is the KL temperature. The `min` clamps the importance ratio from above so a stale rollout assigning very low probability to a high-reward token doesn't produce a runaway gradient.
+Here $\tau_A$ is `adv_tau` and $\tau_{KL}$ is `kl_tau`. The gate uses strict probability-difference thresholds and applies only to the policy-gradient term. The KL term includes every RL member token, including tokens excluded by the gate. The denominator counts all RL members; it is neither the sum of their weights nor the number that pass the gate. Zero advantages contribute no policy-gradient term. Disabled terms and excluded policy-gradient entries are skipped before exponentiation; multiplying a masked infinite value by zero is not used.
+
+The accepted policy-gradient importance ratio $\exp(\ell_t)$ is uncapped. Bounds used for reported mismatch or importance-ratio diagnostics do not cap the optimization objective.
 
 The knobs (under `[trainer.loss]` with `type = "default"`):
 
 | Knob | Default | What it does |
 |---|---|---|
-| `dppo_mask_low` / `dppo_mask_high` | 0.2 / 0.2 | Lower / upper thresholds for DPPO-style token-level masking. |
-| `adv_tau` | 1.0 | Temperature on the advantage term. Set to 0 to drop the policy-gradient term, leaving only the KL regularizer. |
-| `kl_tau` | 1e-3 | Temperature on the KL regularizer. Set to 0 to disable. |
+| `dppo_mask_low` / `dppo_mask_high` | 0.2 / 0.2 | Lower / upper probability-difference thresholds for the advantage-sign gate. |
+| `adv_tau` | 1.0 | Scale of the policy-gradient term. Set to 0 to drop that term. |
+| `kl_tau` | 1e-3 | Scale of the squared-log-ratio penalty against the sampler. Set to 0 to disable that penalty. |
 
 Set `[trainer.loss] type = "default"` and configure via the knobs above. The `ce` and `ref_kl` components are fixed and unaffected by `[trainer.loss]`.
+
+Choose `trainer.loss.type = "ipo"` for a symmetric probability-change gate. It skips the policy-gradient term when the absolute difference between current and sampler token probabilities exceeds `ipo_threshold` (default `0.1`). The squared-log-ratio penalty still covers every eligible RL token. The trainer supports EMA KL with the default and REINFORCE losses. [Typed loss settings](../packages/proximax-configs/src/prime_rl/configs/trainer.py)
+
+### REINFORCE and EMA KL
+
+`trainer.loss.type = "reinforce"` selects a token REINFORCE objective,
+`-advantage * weight * policy_logprob`, with detached importance weights.
+`importance_cap` defaults to `2.0`. Set it to `"None"` to use unit weights.
+
+Both the default policy loss (including Duel MaxRL) and REINFORCE can regularize
+the policy against an exponential moving average (EMA) of its weights. **EMA KL is
+the preferred starting point for asynchronous RL.** It works with the sampled
+action and a reference log probability per token. Keep the run's loss type and
+add this table to enable a coefficient of 0.01.
+
+```toml
+[trainer.loss.ema_kl]
+coefficient = 0.01
+decay = 0.95
+```
+
+The coefficient defaults to zero. Omitting the table, setting `ema_kl = "None"`
+or choosing a zero coefficient skips the penalty, reference allocation and
+reference forward. Decay defaults to `0.95` and must be in `[0, 1)`.
+
+For a sampled token, let `p`, `q` and `e` be its probabilities under the live
+policy, sampler and EMA reference. The penalty is
+`(p/q) * (e/p - log(e/p) - 1)`. At a given history and sampling temperature,
+its expectation is `KL(p || e)` when the recorded `q` is the actual sampling
+distribution and covers every action with policy or reference mass. Top-k,
+top-p and min-p filters can remove that support.
+The trainer treats the sampler and reference as constants. It uses the analytic derivative `(p/q) * log(p/e)` with respect to the live log probability, including the contribution of the uncapped importance ratio. This avoids floating-point cancellation when the reference assigns much higher probability to a token. [Sampled reverse KL](../src/prime_rl/trainer/rl/loss.py) An individual token
+penalty larger than the FP32 range can still overflow before batch reduction.
+
+The trainer multiplies the penalty by the coefficient and each token's RL
+weight, adds it to the RL numerator and divides once by the global count of
+eligible RL action tokens. Positive, negative and zero advantages all receive
+the same penalty for the same probabilities and weight. MaxRL's pass-rate
+scaling and the DPPO gate apply only to the policy gradient. Rollout filters
+run before the trainer sees the batch. By default an all-zero-advantage
+rollout counts toward the batch and its RL tokens are filtered before shipping.
+A zero-advantage RL token in a retained rollout can still contribute. The
+sampler mismatch penalty still compares the live policy to the sampler. CE and
+external distillation use their own token streams and denominators. [Rollout filters](#filters)
+
+The reference is a frozen model sharded like the policy. By default it shares
+the trainer GPUs. An equally wide dedicated GPU group can also host it.
+Before each optimizer step, it scores the same packed tokens, positions and
+temperatures in evaluation mode without gradients. After the step and any
+scheduled weight publication, it updates the reference once, even if the final
+NCCL publication is skipped. Both initialization and updates use policy
+parameters in serving precision (BF16 except for parameters the serving
+model keeps in FP32). The update computes `decay * reference + (1 - decay) * policy`
+in the configured optimization dtype and copies buffers directly. FP32
+optimization preserves small changes that can round away in BF16. The live
+policy keeps its training settings. With active dropout, equal weights can
+give different scores on the two forwards. Use deterministic forwards to
+measure drift from weight updates alone.
+
+A full trainer checkpoint saves the reference weights and persistent buffers, update
+count, last update step and decay. Resume requires matching EMA state and decay.
+The first resumed step scores against that restored reference. Synchronizing
+restored policy weights for serving does not advance it. Weight-only exports
+lack the reference state. The trainer reports `ema_kl`, `ema/updates` and the
+last update step under the historical name `ema/last_publication`.
+Models with history-dependent, nonpersistent caches can give different scores
+after a restart. One example is dynamic RoPE after a longer context has
+changed its rotary frequencies.
+
+Use one full-parameter text run with unquantized serving weights. The reference
+supports the model’s native expert, context and data parallelism. Both chunked and dense vocabulary heads are supported. LoRA,
+router replay, FP8 and quantized weight transfer are unsupported. EMA runs use
+ordinary sequence packing with binary-prefix reuse disabled. Colocated runs
+need memory for the extra model and one reference forward per microbatch on
+the trainer GPUs. Dedicated runs exchange packed records, token scores and
+updated policy shards with the reference group. An external distillation
+reference can independently supply the `ref_kl` component.
+[Default RL loss](#default-rl-loss) · [Reference scoring](#reference-scoring) · [EMA placement and configuration](ema-placement.md)
+
+### Score centering and Sampler Replay
+
+These are two opt-in alternatives from the RG Mix experiments. Both use ordinary
+group rewards and advantages. The choice changes what the learner does with each
+sampled action, and what the inference workers must record. The standard RL
+configuration enables neither method.
+
+**Score centering** uses the behavior policy's most likely tokens to estimate
+the mean of the importance-weighted policy score. To use the RG Mix settings,
+add this to a policy-training config.
+
+```toml
+[trainer.loss]
+type = "reinforce"
+importance_cap = 2.0
+
+[trainer.loss.score_centering]
+top_k = 128
+tail_epsilon = 1e-6
+```
+
+At each generated action, the server records the top 128 token IDs and their
+log probabilities under the full sampling distribution. Generation can still
+draw any token. The learner scores **the same IDs** at that action's temperature.
+It computes the expected capped score explicitly over the head and approximates
+the remaining tokens with a common behavior-to-policy probability ratio. The
+head and tail masses determine detached coefficients. The gradient flows through
+the learner log probabilities. This distinction matters when the drawn token is
+outside the head. Use `reinforce/sampler_tail_mass` and
+`reinforce/trainer_tail_mass` to see how much probability the approximation covers.
+The RG Mix comparison used a mean group baseline and zero EMA coefficient. At
+K=128 each sampled token adds 1 KiB of binary IDs and log probabilities before
+wire encoding. The chunked learner head uses its multi-target PyTorch backward
+path for these candidates.
+
+**Sampler Replay with activation trust weighting (ATW)** records the activations
+that actually produced a rollout. Select this objective to run the replay arm.
+
+```toml
+[trainer.loss]
+type = "sampler_replay"
+atw_threshold = 0.001
+# For multi-host runs, choose one run-specific path mounted at the same location on every role.
+directory = "/shared/rl/my-run/sampler-replay"
+```
+
+The trainer substitutes the recorded residual stream at each decoder boundary
+and the normalized hidden state used by the vocabulary head for each sampled
+action. A straight-through derivative lets the current model learn from those
+values. Before each substitution it measures the cosine similarity of the
+live layer output to the recorded one. The largest layer discrepancy
+`d = max(0, 1 - min_cosine)` gives a detached trust weight
+`max(0, 1 - d / atw_threshold)`. The per-action loss is
+`-advantage * trust * replayed_policy_logprob`. It has no importance-ratio or
+KL multiplier. The denominator counts every eligible RL action across learners,
+including actions with zero trust. Inspect `replay/atw` and `replay/zero_weight`.
+
+Both methods use a Proximax-managed environment worker and positive-temperature,
+unfiltered text generation. Score centering runs on vLLM and on supported SGLang
+policy deployments. Replay currently supports single-request sequences on a full-parameter dense
+BF16 Qwen3, vLLM with one complete decoder per worker, and the native learner
+with CP=1 and an FP32-output vocabulary head. You can use multiple independent
+inference replicas and shard the trainer with FSDP. Prefix caching, speculative
+decoding and binary-prefix packing cannot supply the activation history used here.
+
+Replay storage scales with the number of **predictor tokens, including the prompt**.
+A model with 36 layers and width 2,560 writes about 181 GiB per million predictor
+tokens. Shared-filesystem write bandwidth can limit inference throughput.
+The default `retention = "auto"` reclaims trained records after all learner ranks
+finish the update on a built-in fixed launch. Fixed recovery resamples future
+batches. Elastic and standalone trainers keep accepted records for batch replay.
+Use `"retained"` on a fixed run to keep them deliberately. Elastic requires an
+explicit directory inside its registered output or checkpoint root. Remove the
+run's replay directory once you retire its batches and checkpoints. A crash can
+leave partial captures or complete records if a trainer saves a checkpoint and
+exits before reclaiming that update's files.
+
+The port keeps Proximax's configured head precision and gradient accumulation.
+Matching the historical loss does not guarantee a bitwise repeat of a training run.
+[Original Sampler Replay implementation](https://github.com/chandar-lab/Sampler-Replay/tree/c20dbfb17e5ab189367432a2112d22a168a71e4d)
 
 ### Custom Loss
 
@@ -221,20 +397,21 @@ import torch
 from prime_rl.trainer.rl.loss import LossInputs, LossOutputs
 
 def ppo_clip_loss(inputs: LossInputs, clip_eps: float = 0.2) -> LossOutputs:
-    ratio = torch.exp(inputs.trainer_logprobs - inputs.inference_logprobs)
-    clipped = torch.clamp(ratio, 1 - clip_eps, 1 + clip_eps)
-    surr1 = ratio * inputs.advantages
-    surr2 = clipped * inputs.advantages
-    loss = -torch.min(surr1, surr2)[inputs.loss_mask].sum()
+    mask = inputs.loss_mask
+    log_ratio = inputs.trainer_logprobs[mask] - inputs.inference_logprobs[mask]
+    ratio = log_ratio.exp()
+    clipped = ratio.clamp(1 - clip_eps, 1 + clip_eps)
+    advantages = inputs.advantages[mask]
+    objective = torch.minimum(ratio * advantages, clipped * advantages)
+    if inputs.loss_weights is not None:
+        objective = objective * inputs.loss_weights[mask]
     return LossOutputs(
-        loss=loss,
-        metrics={
-            "clip_frac": (ratio != clipped)[inputs.loss_mask].float().mean(),
-        },
+        loss=-objective.sum(),
+        metrics={"clip_indicator": (ratio != clipped).float()},
     )
 ```
 
-Wire it up:
+Configure the import path in the trainer.
 
 ```toml
 [trainer.loss]
@@ -243,7 +420,7 @@ import_path = "my_module.ppo_clip_loss"
 kwargs = { clip_eps = 0.2 }
 ```
 
-The dataclasses:
+Custom RL losses commonly read these fields. The full input type also exposes optional tensors for score centering and Sampler Replay. [Loss input and output types](../src/prime_rl/trainer/rl/loss.py)
 
 ```python
 @dataclass
@@ -254,6 +431,7 @@ class LossInputs:
     advantages: Float[Tensor, "seq"]
     loss_mask: Bool[Tensor, "seq"]              # this component's member tokens
     loss_weights: Float[Tensor, "seq"] | None   # the component's weight stream (None = 1.0)
+    ema_ref_logprobs: Float[Tensor, "seq"] | None  # trainer-scored EMA stream when enabled
 
 @dataclass
 class LossOutputs:
@@ -261,18 +439,20 @@ class LossOutputs:
     metrics: dict[str, Tensor]
 ```
 
-Anything you put in `metrics` is averaged across sequences and logged with the other trainer metrics.
+Return a summed loss. The trainer applies the component denominator. For metrics, a scalar contributes one observation per sequence and a vector contributes its individual observations. The example's mean clip indicator is the fraction of included token ratios that were clipped.
+
+Keep a custom loss stateless if you can. It runs once per local sequence on each rank, so state must not change inside the call. If the imported callable has `state_dict`/`load_state_dict`, it is checkpointed as the owner `loss` only through a state registry: under elastic execution, or when a fixed run resumes a checkpoint with an exported `state-owners.json` sidecar. A fresh fixed run does not save that state. The [elastic contributor guide](../internal/ELASTIC_CONTRACTS.md#contributor-guide) covers update-level state, resident models, extra optimizers and metrics, with links to the source.
 
 ## Advantage
 
-The per-token training signal is set by `algo.type` and the [algorithm](#the-algorithm-abstraction)'s parameters — every signal is a per-token advantage stream, varying in evaluation site (orchestrator vs. trainer). The `algo.type` values:
+Each algorithm supplies the inputs its trainer loss needs. Group-based RL sends advantages, hard distillation sends CE weights, and reference-based distillation sends teacher log probabilities.
 
 | Type | Component | Effect |
 |---|---|---|
 | `grpo` | `rl` | Configurable group or value-function baseline, with an optional length penalty for group-only credit. |
 | `max_rl` | `rl` | Mean-normalized group credit (maximum-likelihood RL). |
 | `echo` | `rl` + `ce` | Group-norm on action tokens, plus weighted CE on env-provided tokens selected by message role (each role's `alpha` is its ECHO λ), optionally narrowed by a user filter. |
-| `opd` | `ref_kl` | On-policy distillation: per-token reverse KL to a reference model (`model`, an inline frozen hosted model), evaluated in the trainer from shipped reference logprobs. No credit — rollouts keep `advantages = None` (advantage-based filters never fire) and ship no advantage stream; `group_size` only fans out sampling. |
+| `opd` | `ref_kl` | On-policy distillation: per-token reverse KL to a reference model (`teacher`, an inline frozen hosted model), evaluated in the trainer from shipped reference logprobs. No credit — rollouts keep `advantages = None` (advantage-based filters never fire) and ship no advantage stream; `group_size` only fans out sampling. |
 | `opsd` | `ref_kl` | SDFT: per-token reverse KL to a demo-conditioned reference. No credit — rollouts keep `advantages = None` (advantage-based filters never fire) and ship no advantage stream. |
 | `sft` | `ce` | Cross-entropy on the sampled tokens. Assigns no advantage — trains on every sampled token. |
 
@@ -283,6 +463,8 @@ per-group baseline (DR-GRPO without std normalization). For each prompt's group
 of `group_size` rollouts, every token in rollout $i$ receives advantage
 $s_i - \bar{s}$ where $\bar{s}$ is the group mean. When `[value_function]` is
 enabled, an omitted GRPO baseline instead resolves to pure per-token GAE.
+
+For one prompt with rewards `[1, 0, 0, 0]`, the group mean is `0.25`. Mean-baseline GRPO assigns `[0.75, -0.25, -0.25, -0.25]`. MaxRL divides those values by `0.25`, giving `[3, -1, -1, -1]`. MaxRL assumes nonnegative rewards and returns zero advantages when the mean is zero. For a group of size $N$ with independent, on-policy binary draws, the centered MaxRL score estimator corresponds in expectation to the order-$(N-1)$ truncation of the log-success objective before filtering, clipping or token weighting. [MaxRL implementation](../src/prime_rl/orchestrator/algo/max_rl.py)
 
 `[orchestrator.algo.baseline]` selects the credit rule:
 
@@ -332,16 +514,24 @@ class MyAlgorithm(Algorithm):
             rollout.assign_advantages(advantage)
 ```
 
-Add a typed `MyAlgoConfig` to `prime_rl.configs.algorithm` and its discriminated union, then register `"my_algo": MyAlgorithm` in `ALGORITHM_CLASSES`. Pick the hook by *when* your signal is ready: `score_rollout` for per-arrival credit or credit that needs a model call (it's `async`), `score_group` for group-relative credit (GRPO/MaxRL). `assign_advantages` takes a scalar (broadcast over the rollout's trainable tokens — the common case) or a full-length per-token list aligned to the concatenated sample token_ids (process rewards, step-level credit; `0.0` off-mask).
+Add a typed `MyAlgoConfig` to `prime_rl.configs.algorithm` and its discriminated union, then register `"my_algo": MyAlgorithm` in the built-in class table in [the factory](../src/prime_rl/orchestrator/algo/registry.py). Pick the hook by *when* your signal is ready: `score_rollout` for per-arrival credit or credit that needs a model call (it's `async`), `score_group` for group-relative credit (GRPO/MaxRL). `assign_advantages` takes a scalar (broadcast over the rollout's trainable tokens — the common case) or a full-length per-token list aligned to the concatenated sample token_ids (process rewards, step-level credit; `0.0` off-mask).
 
-Each per-token list must match the rollout's completion-token count exactly — validated loudly when the view writes it. Advantage-based filters and metrics derive from the streams (the zero-advantage filter checks for all-zero streams; logged distributions use per-rollout means). Signals that depend on the live policy's weights (like OPD's reverse KL) cannot be precomputed here; those are reference-scoring algorithms, evaluated in the trainer.
+For a per-token list, include every position of every sample in order, including prompt positions. The rollout checks the list against the total length of the concatenated `token_ids`. The loss mask controls which positions train. For scalar credit, `assign_advantages` broadcasts the scalar to trainable positions and writes zero elsewhere. [Rollout contract](../src/prime_rl/orchestrator/types.py)
+
+If the algorithm keeps state across groups (fitted coefficients, running statistics), override `state_dict`/`load_state_dict` on `Algorithm`. The orchestrator saves it per environment with its progress. On restore a missing entry is skipped and an unknown environment only logs a warning; elastic cold resume and recovery use the same path ([contributor guide](../internal/ELASTIC_CONTRACTS.md#contributor-guide)).
 
 ### Reference Scoring
 
-`OPDAlgorithm` / `OPSDAlgorithm` do their model I/O in `score_rollout`: as each rollout arrives they query a reference (the sample's own context for `opd`, the demo-conditioned context for `opsd`) and attach per-token reference logprobs to each sample. Rollouts are consumed serially by the orchestrator's main loop and each carries only a handful of samples, so the in-flight request count is naturally bounded — no explicit concurrency cap:
+OPD and OPSD start reference scoring as each tokenized rollout arrives. They attach the teacher's per-token log probabilities to each sample. Scoring can overlap across rollouts. The orchestrator waits for a group's outstanding scores before computing its credit.
 
-- `opd` — score each sample's own context under the `teacher` (a frozen [model reference](#model-references)) via prefill; fills `ref_logprobs` for the `ref_kl` loss component (on-policy distillation). The `teacher` is typed `FrozenModelConfig`, so `"policy"` isn't representable (the KL would be identically zero).
-- `opsd` — SDFT: prepend an expert demonstration as a leading system message (`template`, with a `{demonstration}` placeholder) and score the sample under that demo-conditioned context. The sample is scored verbatim (`hint_block + token_ids`, slicing the hint's logprobs back off), so the join is BPE-clean and it's robust to tool/multimodal prompts and any number of turns. The scoring reference *is* the live policy — self-distillation names no teacher. opsd builds its own renderer to tokenize the hint block: the tokenizer is always the live policy's (not configurable — there is no separate model), and only the `renderer` family is settable (defaults to `"auto"`, resolved from the policy tokenizer; set it to match a non-auto policy renderer). The demonstration is read from the example's `info[demo_key]`, falling back to a top-level rollout field of the same name (e.g. `answer`).
+OPD and OPSD score the teacher at `temperature=top_p=1`. For each sampled action, the reverse-KL signal compares $\log p_{\mathrm{teacher},1}$ with $\log p_{\mathrm{student},T}$, where $T$ is the effective sampling temperature recorded for that action. Even with identical raw logits, a different actor temperature can produce a distillation signal.
+
+- `opd` scores each sample’s original token sequence under its frozen teacher. Those scores populate `ref_logprobs` for the learner’s `ref_kl` loss. [Model references](#model-references)
+- `opsd` scores the recorded actions under the live policy. It renders the initial prompt with the demonstration at the beginning of the system message, followed by the original system instruction when present. The renderer supplies its usual system scaffold and includes the branch tools and the sampling renderer’s effective chat-template options. OPSD checks the entire original prompt through the generation header against the physical tokens before scoring. It copies every later token verbatim and maps the teacher scores back to the original action positions. OPSD formats `template` with `{demonstration}` from the trace's `info[demo_key]` or the field of that name on the task data. It uses the live policy tokenizer. Set `renderer` to match the policy when it uses a non-default renderer. For GPT-OSS, pin `conversation_start_date` to the same date on the policy and OPSD renderers so replay works across days and hosts.
+
+The serving endpoint must fit the complete conditioned branch and one requested output token. For example, a vLLM endpoint with an 8,192-token context can score an original branch of at most 7,951 tokens when conditioning adds 240 tokens. Leave that headroom when setting rollout lengths. SGLang also enforces a per-request input limit based on its KV cache. The selected endpoint enforces its own limit, including when Elastic changes serving members. A rejected scoring request propagates through group finalization to the orchestrator. Its traceback includes the backend diagnostic and the original and conditioned token counts.
+
+For an older detached row with no message nodes, OPSD accepts a tool-free task prompt (text or a message list, with an optional leading `system_prompt`) when the trace has no recorded calls and the complete rendered prompt ends at the first sampled token on every branch. Rows with missing messages, unknown tools, or a different physical prefix need the original trace to reproduce their teacher context.
 
 ```toml
 [orchestrator.algo]
@@ -349,7 +539,9 @@ type = "opsd"
 demo_key = "demonstration"
 ```
 
-Scoring runs at arrival, *before* the pre-batch filters, so a rollout that is later filtered still cost its reference compute — accepted for the simpler one-rollout-at-a-time shape (advantage-based filters never fire for opd/opsd anyway, since neither assigns an advantage).
+vLLM and the dense Qwen3.5 SGLang worker support prompt-token scoring. OPSD uses the live policy. OPD uses the frozen model and endpoints in its teacher config. [Worker scoring contract](inference.md#request-seeds-and-prompt-scoring)
+
+Reference scoring runs before pre-batch filtering, so filtered rollouts still incur their scoring cost.
 
 ## Filters
 
@@ -361,7 +553,7 @@ Filters drop rollouts between scoring and training. Built-ins (composable):
 | `repetition` | Drops rollouts with high n-gram repetition. |
 | `zero_advantage` | Drops rollouts whose advantage is zero, so the trainer doesn't waste tokens on them. |
 
-The default `[orchestrator]` config registers all three in both filter slots: `post_batch_filters` enforce by default (flagged rollouts are recorded but not shipped to the trainer), while `pre_batch_filters` run in monitor mode (`enforce = false`); flip `enforce = true` there to drop matching rollouts before they consume a slot in the batch. Setting a slot replaces its defaults wholesale:
+The default `[orchestrator]` config registers all three in both filter slots. `gibberish` and `repetition` run in monitor mode (`enforce = false`) in both slots. `zero_advantage` monitors in `pre_batch_filters` and enforces in `post_batch_filters`. At each stage, the first matching filter receives the detection attribution. A rollout is dropped if any enforcing filter matches, even when an earlier monitor-only filter matched first. Enforcement in `pre_batch_filters` drops the rollout before it fills a batch slot, and the drop is counted under the attributed filter's name. Rollouts kept after the pre-batch stage have their annotations cleared, and `post_batch_filters` computes attribution afresh. Enforcement in `post_batch_filters` leaves the rollout out of the trainer payload. Rollouts dropped at either stage stay in the all-arrival metrics. Setting a slot replaces its defaults wholesale:
 
 ```toml
 [[orchestrator.post_batch_filters]]
@@ -376,19 +568,11 @@ Filtered rollouts still appear in W&B distributions, just not in the trainer bat
 
 ## Multi-Turn Trajectories
 
-Multi-turn rollouts (tool use, browser environments, long conversations) used to be stitched into a single fake "single-turn" sample, which silently corrupted the importance ratio when chat templates didn't roundtrip. Since [`verifiers` v0.1.8](https://github.com/PrimeIntellect-ai/verifiers/releases/tag/v0.1.8), `prime-rl` records each LLM request/response as an independent **trajectory step** and merges them at training time using best-effort interleaving — with [renderers](#renderers) as the mechanism that keeps the merge safe by construction.
+Proximax records each model request and response in a multi-turn rollout as a separate **trajectory step**. At training time, steps can share a sample when their token prefixes agree. Keeping the original steps preserves the sampling log probabilities used for importance ratios, including when a chat template changes an earlier turn. [Renderers](#renderers) · [Upstream Verifiers v0.1.8 release](https://github.com/PrimeIntellect-ai/verifiers/releases/tag/v0.1.8)
 
 ### Extension Property
 
-A sequence of trajectory steps has the **extension property** when each successive step's prompt contains all previous prompts and completions as an exact prefix. The trainer relies on this property — when it holds:
-
-- Multiple steps merge into one training sample.
-- Compute scales as $O(T)$ in the trajectory length.
-
-When it breaks (chat template strips past thinking, environment compacts context, an agent hands off to a sub-agent, etc.), the trainer starts a new training sample from that step:
-
-- Graceful fallback to multiple samples — no corrupted data.
-- Worst case (every step breaks extension) is $O(T^2)$.
+A sequence of trajectory steps has the **extension property** when each successive prompt contains all previous prompts and completions as an exact token prefix. Those steps can share one training record, so the trainer processes the shared history once. If the history changes, the next step starts a new record with its actual context. Repeated breaks can duplicate long prefixes across records. Total token positions processed can grow quadratically with the number of turns when each turn adds a similar number of tokens.
 
 ### Best-Effort Interleaving
 
@@ -408,13 +592,13 @@ The orchestrator enforces an **exact prefix invariant**: the prompt at turn $t$ 
 
 ### Renderers
 
-Best-effort interleaving works because the renderer guarantees the exact-prefix invariant *by construction* — it never re-renders prior turns, so it can't lose tokens to chat-template normalization, BPE retokenization drift, or thinking stripping. A renderer turns a model's chat template into a Python object that can:
+A renderer translates a model's chat format into token IDs and parses sampled IDs back into messages. On the next turn it can reuse previous token IDs and append the new environment message. That preserves the exact history the model saw.
 
-- `render_ids(messages)` — tokenize messages to ids the inference engine accepts.
-- `parse_response(completion_ids)` — recover structured `(content, reasoning_content, tool_calls)` from sampled ids.
-- `bridge_to_next_turn(prev_prompt_ids, prev_completion_ids, new_messages)` — extend the previous turn's tokens verbatim with the new environment turn, instead of re-rendering history.
+- `render_ids(messages)` tokenizes the messages for inference.
+- `parse_response(completion_ids)` recovers response content, reasoning and tool calls.
+- `bridge_to_next_turn(prev_prompt_ids, prev_completion_ids, new_messages)` extends the recorded history when the renderer supports it.
 
-When `bridge_to_next_turn` succeeds, the trainer sees the exact token stream the sampler produced; when it can't be proven safe (e.g. the renderer is `DefaultRenderer` and the template's stop sequence is unknown), it returns `None` and the orchestrator falls back to a full re-render — which triggers the new-sample fallback above.
+If the renderer cannot safely extend the history, it returns `None` and the next prompt is rendered in full. Interleaving can still merge the steps when the resulting prefix matches exactly.
 
 A common source of breakage in the absence of a hand-coded renderer is models like Qwen3 whose chat templates strip past `<think>` blocks across user turns:
 
@@ -446,4 +630,4 @@ For the full design rationale (failure modes ruled out, empirical token-identity
 
 ### Discontinuous Trajectories
 
-Some envs are discontinuous by design — e.g. a main agent delegating to a sub-agent and getting back only a summarized result, not the sub-agent's whole conversation. Best-effort interleaving handles this naturally: each agent's contiguous turns merge, the handoff starts a new sample. The trainer never sees fabricated extension where there is none.
+A native text trace can contain ordinary branches with different physical histories. The trainer uses each branch's actual tokens. A prefix shared by siblings can supply context to both while its sampled action receives credit once. Sequential branches with discounting or bootstrapping need an explicit ordering contract. The native producer rejects traces with semantic-parent links or failed compaction. [Training trace validation](../src/prime_rl/orchestrator/episodes.py) · [Branched value credit](value-functions.md#branched-rollouts)

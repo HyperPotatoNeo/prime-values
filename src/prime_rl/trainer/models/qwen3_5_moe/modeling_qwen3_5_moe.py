@@ -18,13 +18,23 @@ from transformers.utils import TransformersKwargs, logging
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.layers.attn import (
     flash_attn_3_varlen_func,
-    flash_attn_4_varlen_func,
     flash_attn_varlen_func,
+    load_flash_attn_4_varlen_func,
+    run_batched_varlen_attention,
 )
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
 from prime_rl.trainer.models.layers.moe import FeedForward, MoE, MoEArgs
+from prime_rl.trainer.models.layers.packed_conv import packed_causal_conv1d
+from prime_rl.trainer.models.layers.qwen35_cp import qwen35_cp_gated_delta
 from prime_rl.trainer.models.layers.rotary_emb import apply_rotary_pos_emb
-from prime_rl.utils.sequence import get_cu_seqlens_from_position_ids, get_cu_seqlens_from_seq_lens
+from prime_rl.trainer.packed_ulysses import PackedUlyssesAttention
+from prime_rl.utils.sequence import (
+    PackedContextParallel,
+    get_cu_seqlens_from_position_ids,
+    get_cu_seqlens_from_seq_lens,
+    prepare_decoder_varlen_offsets,
+    validate_batched_varlen_mask,
+)
 
 from .configuration_qwen3_5_moe import Qwen3_5MoeConfig
 from .converting_qwen3_5_moe import (
@@ -43,13 +53,10 @@ except ImportError:
 
 try:
     from fla.modules import FusedRMSNormGated
-    from fla.ops.cp import FLACPContext, build_cp_context
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 except ImportError:
     chunk_gated_delta_rule = None  # type: ignore
     FusedRMSNormGated = None  # type: ignore
-    FLACPContext = None  # type: ignore
-    build_cp_context = None  # type: ignore
 
 logger = logging.get_logger(__name__)
 
@@ -233,26 +240,19 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         self._causal_conv1d_fn = causal_conv1d_fn
         self._chunk_gated_delta_rule = chunk_gated_delta_rule or torch_chunk_gated_delta_rule
 
-    def _build_cp_context(self, local_seq_len: int, device: torch.device) -> "FLACPContext | None":
-        """Build fla CP context from the local (sharded) sequence length."""
-        cp_group = getattr(self, "cp_group", None)
-        if cp_group is None or build_cp_context is None:
-            return None
-        # Reconstruct global cu_seqlens: single contiguous sequence across all CP ranks
-        global_seq_len = local_seq_len * self.cp_world_size
-        global_cu_seqlens = torch.tensor([0, global_seq_len], dtype=torch.int32, device=device)
-        return build_cp_context(
-            cu_seqlens=global_cu_seqlens,
-            group=cp_group,
-            conv1d_kernel_size=self.conv_kernel_size,
-        )
-
     def forward(
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.LongTensor | None = None,
+        packed_cp: PackedContextParallel | None = None,
     ) -> torch.Tensor:
+        if packed_cp is not None:
+            return qwen35_cp_gated_delta(self, hidden_states, packed_cp)
+        if getattr(self, "cp_group", None) is not None:
+            raise ValueError("Qwen3.5 DeltaNet CP requires the global packed sequence context")
         batch_size, seq_len, _ = hidden_states.shape
+        if cu_seqlens is not None and batch_size != 1:
+            raise ValueError("Qwen3.5 varlen DeltaNet requires a single packed batch row")
 
         mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
         z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
@@ -277,14 +277,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                 seq_idx=seq_idx,
             )
         elif cu_seqlens is not None:
-            cu = cu_seqlens.tolist()
-            conv_outs = []
-            for i in range(len(cu) - 1):
-                s, e = cu[i], cu[i + 1]
-                if s == e:
-                    continue
-                conv_outs.append(self.conv1d(mixed_qkv[:, :, s:e])[:, :, : e - s])
-            mixed_qkv = F.silu(torch.cat(conv_outs, dim=-1))
+            use_fla = self._chunk_gated_delta_rule is chunk_gated_delta_rule
+            mixed_qkv = packed_causal_conv1d(mixed_qkv, self.conv1d, cu_seqlens, use_fla=use_fla)
         else:
             mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, :seq_len])
 
@@ -302,32 +296,17 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
             key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
 
-        # Use fla's native CP when available, otherwise fall back to PyTorch kernel
-        cp_context = self._build_cp_context(seq_len, hidden_states.device)
-        if cp_context is not None:
-            cu_seqlens = cp_context.cu_seqlens
-            core_attn_out, _ = self._chunk_gated_delta_rule(
-                query,
-                key,
-                value,
-                g=g,
-                beta=beta,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=cu_seqlens,
-                cp_context=cp_context,
-            )
-        else:
-            core_attn_out, _ = self._chunk_gated_delta_rule(
-                query,
-                key,
-                value,
-                g=g,
-                beta=beta,
-                initial_state=None,
-                output_final_state=False,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=cu_seqlens,
-            )
+        core_attn_out, _ = self._chunk_gated_delta_rule(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=None,
+            output_final_state=False,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu_seqlens,
+        )
 
         # Gated RMSNorm
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
@@ -460,13 +439,13 @@ class Qwen3_5MoeGatedFlashAttention(Qwen3_5MoeGatedAttentionBase):
     _funcs = {
         2: flash_attn_varlen_func,
         3: flash_attn_3_varlen_func,
-        4: flash_attn_4_varlen_func,
     }
 
     def __init__(self, config: Qwen3_5MoeGatedAttentionConfig, flash_attn_version: int = 4):
         super().__init__(config)
+        self.packed_ulysses: PackedUlyssesAttention | None = None
         self._flash_attn_version = flash_attn_version
-        self.func = self._funcs[flash_attn_version]
+        self.func = load_flash_attn_4_varlen_func() if flash_attn_version == 4 else self._funcs[flash_attn_version]
         self._flash_attn_call = self.func
         if self._flash_attn_version == 4:
             self._flash_attn_call = torch._dynamo.disable(self.func)
@@ -497,7 +476,9 @@ class Qwen3_5MoeGatedFlashAttention(Qwen3_5MoeGatedAttentionBase):
         cu_seqlens: torch.LongTensor | None = None,
         max_seqlen: int | None = None,
     ) -> torch.Tensor:
-        return self._compute_attention(query_states[0], key_states[0], value_states[0], cu_seqlens, max_seqlen)
+        return run_batched_varlen_attention(
+            self._compute_attention, query_states, key_states, value_states, cu_seqlens, max_seqlen
+        )
 
     def attn_projections(
         self,
@@ -531,15 +512,30 @@ class Qwen3_5MoeGatedFlashAttention(Qwen3_5MoeGatedAttentionBase):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         cu_seqlens: torch.LongTensor | None = None,
         max_seqlen: int | None = None,
+        packed_cp: PackedContextParallel | None = None,
     ) -> tuple[torch.Tensor, None]:
         query_states, key_states, value_states, gate = self.attn_projections(hidden_states, position_embeddings)
-        attn_output = self._attention_core(
-            query_states,
-            key_states,
-            value_states,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-        )
+        if self.packed_ulysses is not None:
+            if hidden_states.shape[0] != 1:
+                raise ValueError("Packed Ulysses requires a single sequence row per CP group")
+            attn_output = self.packed_ulysses(
+                query_states[0],
+                key_states[0],
+                value_states[0],
+                packed_cp,
+                scaling=self.scaling,
+                sliding_window=getattr(self, "sliding_window", None),
+            )
+        else:
+            if packed_cp is not None:
+                raise ValueError("Configure packed Ulysses before passing a CP shard")
+            attn_output = self._attention_core(
+                query_states,
+                key_states,
+                value_states,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+            )
         return self.output_proj(attn_output, gate), None
 
 
@@ -623,19 +619,21 @@ class Qwen3_5MoeDecoderLayer(GradientCheckpointingLayer):
         cu_seqlens: torch.LongTensor | None = None,
         max_seqlen: int | None = None,
         routed_experts: Optional[torch.LongTensor] = None,
+        packed_cp: PackedContextParallel | None = None,
     ) -> torch.FloatTensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
 
         # Token mixer
         if self.layer_type == "linear_attention":
-            hidden_states = self.linear_attn(hidden_states, cu_seqlens=cu_seqlens)
+            hidden_states = self.linear_attn(hidden_states, cu_seqlens=cu_seqlens, packed_cp=packed_cp)
         elif self.layer_type == "full_attention":
             hidden_states, _ = self.self_attn(
                 hidden_states=hidden_states,
                 position_embeddings=position_embeddings,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
+                **({"packed_cp": packed_cp} if packed_cp is not None else {}),
             )
 
         hidden_states = residual + hidden_states
@@ -784,6 +782,13 @@ class Qwen3_5MoePreTrainedModel(PreTrainedModelPrimeRL):
     }
 
     @classmethod
+    def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
+        # Upstream Qwen3.5 rule. vLLM allocates A_log in fp32 but the gated norm in the model dtype, so an fp32 norm
+        # would only be narrowed on every load. The converter leaves linear_attn untouched: the training name is the
+        # served name (F32 in the Qwen3.5-35B-A3B checkpoint).
+        return name.endswith("linear_attn.A_log")
+
+    @classmethod
     def is_hf_state_dict(cls, state_dict: dict[str, Tensor]) -> bool:
         return any(
             "mlp.experts.1.up_proj" in name
@@ -840,6 +845,7 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
         inputs_embeds: Optional[torch.FloatTensor] = None,
         routed_experts: Optional[torch.LongTensor] = None,
         seq_lens: Optional[torch.LongTensor] = None,
+        packed_cp: PackedContextParallel | None = None,
     ) -> MoeModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -851,7 +857,12 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
 
         flash_attn_enabled = self.config._attn_implementation in ("flash_attention_2", "flash_attention_3", "fa4")
-        if flash_attn_enabled:
+        if packed_cp is not None:
+            if position_ids.ndim != 2:
+                raise ValueError("Qwen3.5 packed CP requires local 2D text positions")
+            cu_seqlens = packed_cp.global_metadata.cu_seqlens
+            max_seqlen = packed_cp.global_metadata.max_seqlen
+        elif flash_attn_enabled:
             if position_ids.ndim == 3:
                 if inputs_embeds.shape[0] != 1:
                     raise ValueError("3D Qwen3.5 MRoPE positions require batch size 1 for varlen attention")
@@ -865,8 +876,8 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
                         total_tokens=seq_len,
                     )
             else:
-                cu_seqlens, max_seqlen = get_cu_seqlens_from_position_ids(position_ids)
-            torch._dynamo.mark_dynamic(cu_seqlens, 0)
+                cu_seqlens, max_seqlen = get_cu_seqlens_from_position_ids(position_ids, inputs_embeds.shape[:2])
+            cu_seqlens = prepare_decoder_varlen_offsets(cu_seqlens, inputs_embeds.shape[0])
         elif position_ids.ndim == 3 and seq_lens is not None:
             seq_lens = seq_lens.to(device=inputs_embeds.device)
             if seq_lens.numel() > 1 and "full_attention" in self.config.layer_types:
@@ -887,6 +898,7 @@ class Qwen3_5MoeModel(Qwen3_5MoePreTrainedModel):
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
                 routed_experts=routed_experts_layer,
+                packed_cp=packed_cp,
             )
 
         hidden_states = self.norm(hidden_states)
@@ -947,6 +959,7 @@ class Qwen3_5MoeVLMModel(nn.Module):
         mm_token_type_ids: torch.LongTensor | None = None,
         routed_experts: torch.LongTensor | None = None,
         seq_lens: torch.LongTensor | None = None,
+        packed_cp: PackedContextParallel | None = None,
         **kwargs,
     ) -> MoeModelOutputWithPast:
         if inputs_embeds is None:
@@ -1012,6 +1025,7 @@ class Qwen3_5MoeVLMModel(nn.Module):
             position_ids=position_ids,
             routed_experts=routed_experts,
             seq_lens=seq_lens,
+            packed_cp=packed_cp,
         )
 
 
@@ -1160,8 +1174,12 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
         image_grid_thw: Optional[torch.LongTensor] = None,
         mm_token_type_ids: Optional[torch.LongTensor] = None,
         seq_lens: Optional[torch.LongTensor] = None,
+        packed_cp: PackedContextParallel | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> PrimeLmOutput:
+        validate_batched_varlen_mask(
+            attention_mask, input_ids if input_ids is not None else inputs_embeds, self.config._attn_implementation
+        )
         assert use_cache is None, "use_cache is not supported for custom qwen3_5_moe for now"
         assert past_key_values is None, "past_key_values is not supported for custom qwen3_5_moe for now"
 
@@ -1182,6 +1200,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
                 mm_token_type_ids=mm_token_type_ids,
                 routed_experts=routed_experts,
                 seq_lens=seq_lens,
+                packed_cp=packed_cp,
             )
         else:
             outputs = self.model(
@@ -1190,6 +1209,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
                 inputs_embeds=inputs_embeds,
                 routed_experts=routed_experts,
                 seq_lens=seq_lens,
+                packed_cp=packed_cp,
             )
 
         hidden_states = outputs.last_hidden_state

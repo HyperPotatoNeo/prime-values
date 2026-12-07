@@ -24,6 +24,8 @@ from renderers import RendererConfig
 from prime_rl.configs.shared import ClientConfig
 from prime_rl.utils.client import (
     ClientIdentity,
+    FrozenRouteClaims,
+    FrozenRouteGuard,
     PrefillScorer,
     client_identity,
     load_lora_adapter,
@@ -109,6 +111,9 @@ class ElasticInferencePool:
     Discovers servers via DNS, tracks adapter state, syncs LoRA adapters.
     """
 
+    frozen_route_guard: FrozenRouteGuard | None = None
+    frozen_route_claims: FrozenRouteClaims | None = None
+
     def __init__(
         self,
         client_config: ClientConfig,
@@ -117,12 +122,14 @@ class ElasticInferencePool:
         eval_client_type: str = "openai_chat_completions",
         renderer_config: RendererConfig | None = None,
         pool_size: int | None = None,
+        tokenizer_name: str | None = None,
     ):
         self.logger = get_logger()
         self.client_config = client_config
         self.model_name = model_name
         self.base_model_name = model_name  # Keep original for health checks
-        self.renderer_model_name = model_name if train_client_type == "renderer" else None
+        self.tokenizer_name = tokenizer_name or model_name
+        self.renderer_model_name = self.tokenizer_name if train_client_type == "renderer" else None
         self.hostname = client_config.elastic.hostname
         self.port = client_config.elastic.port
         self.sync_interval = client_config.elastic.sync_interval
@@ -134,6 +141,7 @@ class ElasticInferencePool:
 
         self._servers: dict[str, ServerState] = {}
         self._admin_clients: dict[str, AsyncClient] = {}
+        self.serving_route_revision = 0
         self._lock = asyncio.Lock()
         self._desired: AdapterState = AdapterState()
 
@@ -156,6 +164,7 @@ class ElasticInferencePool:
         eval_client_type: str = "openai_chat_completions",
         renderer_config: RendererConfig | None = None,
         pool_size: int | None = None,
+        tokenizer_name: str | None = None,
     ) -> ElasticInferencePool:
         if client_config.elastic is None:
             raise ValueError("Elastic inference pool requires elastic config")
@@ -166,6 +175,7 @@ class ElasticInferencePool:
             eval_client_type=eval_client_type,
             renderer_config=renderer_config,
             pool_size=pool_size,
+            tokenizer_name=tokenizer_name,
         )
         await pool.start()
         return pool
@@ -243,7 +253,9 @@ class ElasticInferencePool:
         return min(self.train_clients, key=lambda c: load[client_identity(c)])
 
     async def score(self, token_ids: list[int]) -> list[float]:
-        return await self._scorer.score(self.train_clients, self.model_name, token_ids)
+        return await self._scorer.score(
+            self.train_clients, self.model_name, token_ids, route_guard=self.frozen_route_guard
+        )
 
     @property
     def admin_clients(self) -> list[AsyncClient]:
@@ -405,6 +417,9 @@ class ElasticInferencePool:
         self.logger.debug(f"Discovered new inference server: {ip}")
         self._admin_clients[ip] = admin_client
         self._servers[ip] = ServerState(ip=ip, url=self._build_url(ip), status="discovering")
+        self.serving_route_revision += 1
+        if self.frozen_route_claims is not None:
+            self.frozen_route_claims.claim(str(admin_client.base_url))
         await self._sync_server_adapter(ip)
         return True
 
@@ -412,6 +427,7 @@ class ElasticInferencePool:
         self.logger.debug(f"Inference server removed: {ip}")
         self._servers.pop(ip, None)
         if ip in self._admin_clients:
+            self.serving_route_revision += 1
             await self._admin_clients.pop(ip).aclose()
 
     async def sync(self) -> tuple[int, int]:

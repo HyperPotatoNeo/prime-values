@@ -1,9 +1,12 @@
 import math
+import uuid
 from types import SimpleNamespace
 
 import pytest
+import verifiers.v1 as vf
 
 from prime_rl.orchestrator.metrics import EvalRollouts, Stat, TrainRollouts
+from prime_rl.orchestrator.observations import ObservationWindow
 from prime_rl.orchestrator.utils import compute_pass_metrics
 
 
@@ -35,7 +38,7 @@ def mk(
     """Duck-typed stand-in for ``Rollout``, exposing only the Trace properties the metrics read."""
     return SimpleNamespace(
         reward=reward,
-        rewards=rewards or {},
+        rewards={name: vf.Reward(score=score) for name, score in (rewards or {}).items()},
         num_total_tokens=num_total_tokens,
         num_input_tokens=num_input_tokens,
         num_output_tokens=num_output_tokens,
@@ -54,7 +57,7 @@ def mk(
         filter_results=filter_results or {},
         timing=SimpleNamespace(
             setup=SimpleNamespace(duration=setup),
-            generation=SimpleNamespace(duration=generation),
+            agent=SimpleNamespace(duration=generation),
             finalize=SimpleNamespace(duration=finalize),
             scoring=SimpleNamespace(duration=scoring),
         ),
@@ -184,3 +187,100 @@ def test_compute_pass_metrics_matches_closed_form():
     assert out["pass@2"] == 1.0 - math.comb(2, 2) / math.comb(4, 2)
     assert out["pass^2"] == math.comb(2, 2) / math.comb(4, 2)
     assert set(out) == {"pass@1", "pass@2", "pass@4", "pass^1", "pass^2", "pass^4"}
+
+
+def test_independent_proof_metrics_reach_train_and_eval_wandb():
+    rows = [
+        mk(
+            group_id="proof",
+            reward=0,
+            metrics={"proof_group_size": 8, "proof_sol_score": int(i == 0), "proof_qwen_score": 0, "proof_rl_score": 0},
+        )
+        for i in range(8)
+    ]
+    metrics = train_wandb(rows)
+    assert metrics["train/agg/all/proof/sol/pass@1"] == 1 / 8
+    assert metrics["train/agg/all/proof/sol/pass@8"] == 1
+    assert metrics["train/agg/all/proof/rl/pass@8"] == 0
+    evaluation = EvalRollouts(rows, group_size=8).metrics.to_wandb(prefix="eval/nemotron", subset="all")
+    assert evaluation["eval/nemotron/all/proof/sol/pass@8"] == 1
+
+
+def test_compact_diagnostic_observations_preserve_metric_denominators():
+    group = uuid.UUID(int=1)
+    rows = [
+        mk(
+            0,
+            group_id=group,
+            is_trainable=False,
+            is_filtered=True,
+            metrics={"proof_group_size": 2, "proof_qwen_score": 0, "sparse": 7},
+            rewards={"correct": 0},
+            generation=3,
+        ),
+        mk(
+            1,
+            group_id=group,
+            metrics={"proof_group_size": 2, "proof_qwen_score": 1},
+            rewards={"correct": 1},
+            generation=9,
+        ),
+        mk(
+            0,
+            env_name="other",
+            group_id=uuid.UUID(int=2),
+            has_error=True,
+            metrics={"proof_group_size": 2, "proof_qwen_score": None},
+        ),
+    ]
+    for i, row in enumerate(rows):
+        row.id, row.off_policy_steps, row.info = str(i), i, {"large_transcript": object()}
+    rows[1].info["proof_completed_group"] = dict(
+        size=2, qwen=dict(lower=1, upper=1), sol=dict(lower=0, upper=1), rl=dict(lower=0, upper=1)
+    )
+    rows[0].rewards["not_reported"] = None
+    window = ObservationWindow()
+    window.add(rows[:1])
+    window.add(rows[1:2])
+    snapshots = window.all(rows[2:])
+    for subset in ("all", "effective"):
+        expected = TrainRollouts(rows) if subset == "all" else TrainRollouts(rows).effective
+        actual = snapshots if subset == "all" else snapshots.effective
+        assert actual.metrics.to_wandb(prefix="train/agg", subset=subset) == expected.metrics.to_wandb(
+            prefix="train/agg", subset=subset
+        )
+    values = snapshots.metrics.to_wandb(prefix="train/agg", subset="all")
+    assert values["train/agg/all/proof/qwen/reward_resolved"] == 0.5
+    assert values["train/agg/all/metrics/sparse/mean"] == 7
+    assert "train/agg/all/rewards/not_reported/mean" not in values
+    assert set(snapshots.by_env()) == {"env", "other"}
+    assert window.dropped[0].group_id == group
+    assert "large_transcript" not in window.dropped[0].info
+    assert not hasattr(window.dropped[0], "samples")
+    rows[0].metrics["sparse"] = 99
+    assert window.dropped[0].metrics["sparse"] == 7
+
+
+@pytest.mark.parametrize("missing", [0, 1, 2])
+def test_effective_pass_at_k_does_not_inherit_missing_siblings(missing):
+    from prime_rl.orchestrator.proof_metrics import stamp_completed_proof_group
+
+    rows = [mk(0, metrics={"proof_group_size": 3, "proof_rl_score": 0}, has_error=i == missing) for i in range(3)]
+    for r in rows:
+        r.info = {}
+    rows[missing].metrics = {}
+    stamp_completed_proof_group(rows)
+    for subset, arrivals in [("all", rows), ("effective", [r for r in rows if not r.has_error])]:
+        out = TrainRollouts(arrivals).metrics.to_wandb(prefix="train", subset=subset)
+        p = f"train/{subset}/proof"
+        assert out[f"{p}/samples"] == (3 if subset == "all" else 2)
+        assert out[f"{p}/rl/pass@1_upper"] == (1 / 3 if subset == "all" else 0)
+        assert out[f"{p}/rl/complete_groups@3"] == int(subset == "all")
+    # The all-arrival marker belongs to this final arrival, but the effective
+    # window has only a single answer even if the final arrival was eligible.
+    assert (
+        TrainRollouts(rows[-1:]).metrics.to_wandb(prefix="train", subset="all")["train/all/proof/rl/pass@3_upper"] == 1
+    )
+    assert "train/effective/proof/rl/pass@3_upper" not in TrainRollouts(rows[-1:]).metrics.to_wandb(
+        prefix="train", subset="effective"
+    )

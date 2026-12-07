@@ -3,13 +3,16 @@ import ctypes
 import gc
 import logging
 import math
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import orjson
 
+from prime_rl.configs.inference_backend import resolve_allocated_policy_urls, serving_addresses
 from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.orchestrator.sampler import local_wildcard_addresses, native_sampling_route
 from prime_rl.orchestrator.value_context import validate_group_leave_one_out_renderer
 from prime_rl.utils.client import setup_inference_pool
 from prime_rl.utils.logger import InterceptHandler, get_logger, setup_logger
@@ -32,8 +35,12 @@ async def setup_policy_inference_pool(*, config: OrchestratorConfig, tokenizer):
     use plain chat-completions."""
     from renderers.base import create_renderer
 
+    from prime_rl.orchestrator.algo.base import validate_tokenizer_compatibility
+
     client_config = config.model.client
     model_name = config.model.name
+    if config.learner_tokenizer_name is not None:
+        await asyncio.to_thread(validate_tokenizer_compatibility, config.tokenizer.name, config.learner_tokenizer_name)
     renderer = create_renderer(tokenizer, config.renderer)
     value_config = getattr(config, "value_function", None)
     if value_config is not None and value_config.privileged_context == "group_leave_one_out":
@@ -43,14 +50,70 @@ async def setup_policy_inference_pool(*, config: OrchestratorConfig, tokenizer):
         get_logger().info("Using direct renderer rollout client")
     else:
         get_logger().info("No policy-sourced train env — renderer kept for client-side tokenization only")
+    wildcard_families = getattr(config, "local_policy_wildcard_families", {})
+    fixed_endpoints = local_wildcard_addresses(wildcard_families) | {
+        ("::1", port) for port, families in wildcard_families.items() if 6 in families
+    }
+    local_sockets = {
+        f"http://{'[' + host + ']' if ':' in host else host}:{port}": None
+        for host, port in getattr(config, "local_policy_sockets", ())
+    }
+    if local_sockets:
+        resolved = await asyncio.to_thread(resolve_allocated_policy_urls, local_sockets)
+        fixed_endpoints.update(address for url in resolved for address in serving_addresses(url))
+    native_urls = getattr(config, "native_policy_urls", ())
+    if getattr(config, "fixed_policy_node", None):
+        # Only fixed Slurm supplies these listeners. Learn numeric addresses on
+        # this allocation before a same-named frozen client can select a worker.
+        mutable_name = (config.model.lora.name if config.model.lora else None) or model_name
+        algorithms = [env.algo or config.algo for env in config.train.env] or [config.algo]
+        references = [algo.teacher if algo.type == "opd" else algo.sampling.source for algo in algorithms]
+        if (
+            config.fixed_sglang
+            or client_config.is_elastic
+            or any(ref != "policy" and ref.name == mutable_name for ref in references)
+        ):
+            listeners, _ = config.allocated_policy_listeners()
+            urls = await asyncio.to_thread(resolve_allocated_policy_urls, listeners)
+            config.validate_policy_routes(
+                list(urls),
+                sglang=config.fixed_sglang,
+                managed_policy=not client_config.is_elastic,
+                ipv4_wildcard_ports=config.local_policy_ipv4_wildcard_ports,
+            )
+            fixed_endpoints.update(address for url in urls for address in serving_addresses(url))
     inference_pool = await setup_inference_pool(
         client_config,
         model_name=model_name,
         train_client_type="renderer",
         eval_client_type="openai_chat_completions",
         renderer_config=config.renderer,
+        tokenizer_name=config.tokenizer.name,
         pool_size=config.pool_size,
+        **({"allocation_owned": True} if "PRIME_ELASTIC_CONTEXT" in os.environ else {}),
     )
+    if config.model.lora is not None or "PRIME_ELASTIC_CONTEXT" in os.environ:
+        inference_pool.lora_name = config.model.lora.name if config.model.lora else None
+    if "PRIME_ELASTIC_CONTEXT" in os.environ:
+        # Elastic owns all live routes and checks the backend configuration at admission.
+        inference_pool.native_sampling_route = lambda _url: True
+    elif native_urls and getattr(config, "fixed_policy_node", None):
+        # The fixed launcher knows its router URLs only for the stock, unmodified backend wiring.
+        inference_pool.native_sampling_route = frozenset(native_urls).__contains__
+    elif native_urls:
+        client_urls = [client_config.router_url] if client_config.is_elastic else client_config.base_url
+        inference_pool.native_sampling_route = await asyncio.to_thread(
+            native_sampling_route,
+            native_urls,
+            config.local_policy_wildcard_families,
+            [url for url in client_urls if url],
+            local_workers=bool(local_sockets),
+            uvicorn_binds=config.fixed_sglang,
+        )
+    if fixed_endpoints:
+        inference_pool.fixed_policy_endpoints = frozenset(fixed_endpoints)
+    if ports := getattr(config, "local_policy_ipv4_wildcard_ports", ()):
+        inference_pool.local_policy_ipv4_wildcard_ports = tuple(ports)
     return renderer, inference_pool
 
 
@@ -96,7 +159,14 @@ def trim_process_memory() -> None:
         get_logger().debug(f"malloc_trim(0) failed: {exc!r}")
 
 
-def get_weight_dir(output_dir: Path, step: int, check_exists: bool = True, wait_timeout: int | None = None) -> Path:
+def get_weight_dir(
+    output_dir: Path,
+    step: int,
+    check_exists: bool = True,
+    wait_timeout: int | None = None,
+    *,
+    adapter: bool | None = None,
+) -> Path:
     """Get the weight directory for a given checkpoint step.
 
     Args:
@@ -107,20 +177,30 @@ def get_weight_dir(output_dir: Path, step: int, check_exists: bool = True, wait_
             (useful for NCCL mode where weights are broadcasted, not stored on disk).
         wait_timeout: Maximum time in seconds to wait for a stable directory to appear.
             If None, no waiting is performed.
+        adapter: Validate a serving adapter (True) or full model (False). None checks readiness markers only.
     """
     ckpt_weight_dir = get_step_path(get_ckpt_dir(output_dir), step) / "weight"
     broadcast_weight_dir = get_step_path(get_broadcast_dir(output_dir), step)
 
+    invalid = None
+
     def find_stable_dir() -> Path | None:
-        # For checkpoint weights, check STABLE file in parent directory (checkpoints/step_{step}/STABLE)
-        ckpt_step_dir = get_step_path(get_ckpt_dir(output_dir), step)
-        if (ckpt_step_dir / "STABLE").exists() and ckpt_weight_dir.exists():
-            return ckpt_weight_dir
+        nonlocal invalid
+        for path, marker in (
+            (ckpt_weight_dir, ckpt_weight_dir.parent / "STABLE"),
+            (broadcast_weight_dir, broadcast_weight_dir / "STABLE"),
+        ):
+            if not marker.is_file() or not path.is_dir():
+                continue
+            if adapter is not None:
+                from prime_rl.orchestrator.ckpt import validate_serving_weights
 
-        # For broadcast weights, check STABLE file in the broadcast directory itself
-        if (broadcast_weight_dir / "STABLE").exists() and broadcast_weight_dir.exists():
-            return broadcast_weight_dir
-
+                try:
+                    validate_serving_weights(path, adapter=adapter)
+                except (FileNotFoundError, ValueError, TypeError, KeyError) as error:
+                    invalid = error
+                    continue
+            return path
         return None
 
     # Check immediately, then wait if needed
@@ -138,6 +218,8 @@ def get_weight_dir(output_dir: Path, step: int, check_exists: bool = True, wait_
     if not check_exists:
         return broadcast_weight_dir
 
+    if invalid is not None:
+        raise ValueError(f"No complete serving weights for step {step}: {invalid}") from invalid
     raise FileNotFoundError(f"No weight directory found for checkpoint step {step}")
 
 

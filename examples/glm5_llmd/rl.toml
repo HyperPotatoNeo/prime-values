@@ -47,7 +47,7 @@ non_cached_tokens = 128 # if <128 tokens, skip prefill go to decode immediately
 
 [slurm]
 job_name = "glm5-llmd"
-partition = "all" # FILL IN: set to your cluster's partition
+# Set partition to the Slurm partition for your deployment.
 
 [trainer]
 dist_timeout_seconds = 1800

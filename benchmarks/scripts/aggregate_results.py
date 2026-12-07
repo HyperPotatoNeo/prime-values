@@ -19,9 +19,6 @@ SHORTENED_ATTN_MAPPING = {
     "flash_attention_4": "FA4",
 }
 
-# These words are stripped from the device name to get the short name
-DEVICE_NAME_STRIP_WORDS = ["NVIDIA", "RTX", "80GB", "40GB"]
-
 
 class AggregateConfig(BaseConfig):
     """Configuration for aggregating benchmark results."""
@@ -35,9 +32,8 @@ class AggregateConfig(BaseConfig):
 
 def get_hardware(config: dict) -> str:
     num_gpus = config.get("num_gpus", 1)
-    device_name = config.get("device_name", "Unknown")
-    short_name = " ".join(word for word in device_name.split() if word not in DEVICE_NAME_STRIP_WORDS)
-    return f"{num_gpus}x{short_name}"
+    device_name = config.get("device_name") or "Unknown"
+    return f"{num_gpus}x{device_name.removeprefix('NVIDIA ')}"
 
 
 def get_training_type(config: dict) -> str:
@@ -49,20 +45,27 @@ def get_training_type(config: dict) -> str:
 
 
 def get_config_key(config: dict) -> str:
-    """Get a unique key for a benchmark configuration."""
-    return "|".join(
-        [
-            config.get("model_name", "unknown"),
-            get_hardware(config),
-            config.get("type", "rl"),
-            str(config.get("lora_rank") or "none"),
-            str(config.get("seq_len", 0)),
-            config.get("ac", "None"),
-            config.get("attention", "unknown"),
-            str(config.get("ep", 1)),
-            str(config.get("cp", 1)),
-        ]
-    )
+    """Match workloads across software revisions. Keep new workload fields distinct by default."""
+    metadata = {
+        "output",
+        "dry_run",
+        "timeout",
+        "docker_image",
+        "commit_sha",
+        "timestamp",
+        "success",
+        "error_reason",
+        "time_taken",
+    }
+    workload = {key: value for key, value in config.items() if key not in metadata}
+    if workload.get("device_name"):
+        workload["device_name"] = workload["device_name"].removeprefix("NVIDIA ")
+    for key, default in (("ep", 1), ("cp", 1), ("micro_batches", 2), ("fused_lm_head_token_chunk_size", None)):
+        workload.setdefault(key, default)
+    targets = workload.pop("selective_targets", None)
+    if workload.get("ac") == "Selective":
+        workload["selective_targets"] = sorted(set(targets)) if targets else None
+    return json.dumps(workload, sort_keys=True, separators=(",", ":"))
 
 
 def load_json_dir(directory: Path) -> list[dict]:
@@ -106,7 +109,7 @@ def sorting_key(x: dict) -> tuple:
         x["config"]["seq_len"],
         -x["metrics"]["throughput"]["mean"],
         get_hardware(x["config"]),
-        x["config"]["ac"],
+        x["config"].get("ac") or "",
         x["config"]["attention"],
     )
 
@@ -125,30 +128,54 @@ def generate_markdown(
             model = r["config"]["model_name"]
             by_model.setdefault(model, []).append(r)
 
-    commit = results[0]["config"].get("commit_sha", "unknown") if results else "unknown"
-    docker_image = results[0]["config"].get("docker_image", "unknown") if results else "unknown"
+    successful = [r["config"] for rows in by_model.values() for r in rows]
+    commits = {cfg.get("commit_sha") or "unknown" for cfg in successful}
+    images = {cfg.get("docker_image") or "unknown" for cfg in successful}
+    baseline_sources = {row["source"] for row in baselines.values() if "source" in row}
 
     lines = [
         "# Performance Benchmarks",
         "",
-        "Automated benchmark results for prime-rl using `--bench` flag.",
+        "Prime Values benchmark results generated with `--bench`.",
         "",
         f"**Last Updated:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}  ",
-        f"**Commit:** `{commit}`  ",
-        f"**Docker Image:** `{docker_image}`",
+        f"**Commit:** {', '.join(sorted(commits)) or 'unknown'}  ",
+        f"**Reported Docker image:** {', '.join(sorted(images)) or 'unknown'}",
         "",
         f"> :warning: indicates regression > {threshold * 100:.0f}% from baseline",
         f"> diffs shown when abs(change) >= {diff_display_threshold * 100:.1f}% (except regressions, which always show diffs)",
         "",
-        "> :clock10: The Step Time shown is the time taken per micro batch. This differs from what gets displayed in the bench table which is the total step time."
+        "> Step time is the measured duration of a full optimizer update.",
         "",
     ]
+    if len(baseline_sources) == 1:
+        lines.extend([f"Baseline commit / reported image: {next(iter(baseline_sources))}", ""])
 
     for model, model_results in sorted(by_model.items()):
         lines.append(f"## {model.split('/')[-1]}")
         lines.append("")
-        lines.append("| Type | SeqLen | AC | Attn | EP | CP | Hardware | MFU | TPS | Step Time | Peak Mem |")
-        lines.append("|------|--------|----|----|----|----|----------|-----|-----|-----------|----------|")
+        show_software = len(commits) > 1 or len(images) > 1
+        columns = [
+            "Type",
+            "SeqLen",
+            "Microbatches",
+            "AC",
+            "Head chunk",
+            "Attn",
+            "EP",
+            "CP",
+            "Hardware",
+            "MFU",
+            "TPS",
+            "Step Time",
+            "Peak Mem",
+        ]
+        if show_software:
+            columns.append("Commit / image")
+        if len(baseline_sources) > 1:
+            columns.append("Baseline commit / image")
+        lines.append("| " + " | ".join(columns) + " |")
+        lines.append("|" + "---|" * len(columns))
 
         for r in sorted(model_results, key=sorting_key):
             cfg, m = r["config"], r["metrics"]
@@ -166,8 +193,8 @@ def generate_markdown(
                 True,
             )
             step_str, step_reg = format_metric(
-                cfg["seq_len"] * cfg["num_gpus"] / m["throughput"]["mean"],
-                None,
+                m["step_time"]["mean"],
+                bl.get("step_time"),
                 threshold,
                 diff_display_threshold,
                 "{:.2f}s",
@@ -177,10 +204,29 @@ def generate_markdown(
             has_regressions = has_regressions or mfu_reg or tps_reg or step_reg
             attn = SHORTENED_ATTN_MAPPING.get(cfg["attention"], cfg["attention"])
 
-            lines.append(
-                f"| {get_training_type(cfg)} | {cfg['seq_len']} | {cfg.get('ac', 'None')} | {attn} | {cfg.get('ep', 1)} | {cfg.get('cp', 1)} | {get_hardware(cfg)} | "
-                f"{mfu_str} | {tps_str} | {step_str} | {m['peak_memory']['gib']:.1f} GiB |"
-            )
+            ac = cfg.get("ac") or "None"
+            if ac == "Selective":
+                ac += " (" + ", ".join(cfg.get("selective_targets") or ["trainer default"]) + ")"
+            row = [
+                get_training_type(cfg),
+                cfg["seq_len"],
+                cfg.get("micro_batches", 2),
+                ac,
+                cfg.get("fused_lm_head_token_chunk_size") or "trainer default",
+                attn,
+                cfg.get("ep", 1),
+                cfg.get("cp", 1),
+                get_hardware(cfg),
+                mfu_str,
+                tps_str,
+                step_str,
+                f"{m['peak_memory']['gib']:.1f} GiB",
+            ]
+            if show_software:
+                row.append(f"{cfg.get('commit_sha') or 'unknown'} / {cfg.get('docker_image') or 'unknown'}")
+            if len(baseline_sources) > 1:
+                row.append(bl.get("source", "unmatched"))
+            lines.append("| " + " | ".join(map(str, row)) + " |")
         lines.append("")
 
     failed = [r for r in results if not r["config"]["success"]]
@@ -204,14 +250,24 @@ def main():
 
     baseline_results = load_json_dir(config.baselines_dir)
     baselines = {}
+    ambiguous = set()
     for r in baseline_results:
         if r["config"]["success"]:
             m = r["metrics"]
-            baselines[get_config_key(r["config"])] = {
+            key = get_config_key(r["config"])
+            measurement = {
                 "mfu": m["mfu"]["mean"],
                 "throughput": m["throughput"]["mean"],
                 "step_time": m["step_time"]["mean"],
+                "source": f"{r['config'].get('commit_sha') or 'unknown'} / {r['config'].get('docker_image') or 'unknown'}",
             }
+            if key in baselines and baselines[key] != measurement:
+                ambiguous.add(key)
+            baselines[key] = measurement
+    for key in ambiguous:
+        del baselines[key]
+    if ambiguous:
+        print(f"Skipped {len(ambiguous)} workloads with conflicting baseline measurements", file=sys.stderr)
     print(f"Loaded {len(baselines)} baseline entries", file=sys.stderr)
 
     markdown, has_regressions = generate_markdown(

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools @ https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl#sha256=ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2", "wheel @ https://files.pythonhosted.org/packages/2e/29/69cfbb602cd91690c55d38ba9fe53e6a7e76a6fa647bf38f19c138d25449/wheel-0.48.0-py3-none-any.whl#sha256=3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab", "packaging @ https://files.pythonhosted.org/packages/63/34/ba1c580383c9eada3711951fef0795c80b829a078d72188184bcab9dd527/packaging-26.3-py3-none-any.whl#sha256=d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c", "cmake @ https://files.pythonhosted.org/packages/7e/d5/664ea06d01864f25d6067f09fa218404e4d588edd5e495135ac91429fecb/cmake-4.4.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=f773a0544c66370408f451acd487c2c643b0dfebb48c5d64f3638bc1bb820238"]
+build-backend = "backend"
+backend-path = ["."]
+
+[project]
+name = "tensorboard-data-server"
+version = "0.7.2+proximax.tls1"
+requires-python = ">=3.7"
+dependencies = []
+license = "Apache-2.0"
+
+[tool.uv]
+cache-keys = [
+    { file = "**/*" },
+    { file = "../sources.json" },
+    { file = "../toolchain.json" },
+    { file = "../prepare.py" },
+    { file = "../verify.py" },
+    { file = "../maturin_backend.py" },
+    { env = "PRIME_NATIVE_TLS_PROFILE" },
+]

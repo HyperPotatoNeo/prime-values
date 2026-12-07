@@ -1,0 +1,21 @@
+    # Select interfaces for the prefill/decode transfer after both shared and
+    # role-specific environment settings have been applied.
+    if [ -z "${GLOO_SOCKET_IFNAME:-}" ]; then
+        GLOO_IFNAME=$(ip -o -4 addr show to "$LOCAL_IP" 2>/dev/null | awk '{print $2; exit}')
+        if [ -n "$GLOO_IFNAME" ]; then export GLOO_SOCKET_IFNAME=$GLOO_IFNAME; fi
+    fi
+    if [ -z "${UCX_NET_DEVICES:-}" ]; then
+        # Prefer active InfiniBand ports, then active RoCE ports. When neither
+        # is available, allow UCX to use its other transports.
+        rdma_ports() {
+            for port in /sys/class/infiniband/*/ports/*; do
+                [ "$(cat "$port/link_layer" 2>/dev/null)" = "$1" ] || continue
+                grep -q '^[[:space:]]*4:[[:space:]]*ACTIVE' "$port/state" || continue
+                dev=${port%/ports/*}
+                echo "$(basename "$dev"):$(basename "$port")"
+            done | paste -sd,
+        }
+        UCX_NET_DEVICES=$(rdma_ports InfiniBand)
+        [ -n "$UCX_NET_DEVICES" ] || UCX_NET_DEVICES=$(rdma_ports Ethernet)
+        export UCX_NET_DEVICES=${UCX_NET_DEVICES:-all}
+    fi

@@ -32,6 +32,8 @@ class ValueEvaluatorRuntime:
             device=self.device,
             dtype=DTYPE_MAP[config.evaluator.dtype],
         )
+        if self.model.fp32_router_state_keys:
+            torch.set_float32_matmul_precision(config.matmul_precision)
         self.model.eval()
         self.model_lock = threading.Lock()
         self.update_stream = torch.cuda.Stream(device=self.device)
@@ -77,6 +79,11 @@ class ValueEvaluatorRuntime:
             loaded: set[str] = set()
             with torch.cuda.stream(self.update_stream), torch.inference_mode():
                 for layer in layers:
+                    for key in target_model.fp32_router_state_keys.intersection(layer):
+                        if layer[key].dtype != torch.float32:
+                            raise RuntimeError(
+                                f"value router weight {key} expected float32, received {layer[key].dtype}"
+                            )
                     result = target_model.load_state_dict(layer, strict=False)
                     if result.unexpected_keys:
                         raise RuntimeError(f"unexpected value weights: {result.unexpected_keys}")

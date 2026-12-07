@@ -1,0 +1,74 @@
+site_name: Proximax
+site_description: A handbook for training language models with asynchronous reinforcement learning.
+extra:
+  repository_url: https://github.com/HyperPotatoNeo/prime-values
+
+theme:
+  name: material
+  font: false
+  logo: assets/daylight-mark.svg
+  favicon: assets/daylight-mark.svg
+  features:
+    - navigation.footer
+    - search.highlight
+    - content.code.copy
+
+extra_css:
+  - assets/handbook.css
+
+plugins:
+  - search
+hooks:
+  - scripts/handbook.py
+markdown_extensions:
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.arithmatex:
+      generic: true
+      tex_inline_wrap: ["", ""]
+      tex_block_wrap: ["", ""]
+
+validation:
+  nav:
+    omitted_files: warn
+  links:
+    unrecognized_links: warn
+    anchors: warn
+
+nav:
+  - Handbook: README.md
+  - Start here:
+      - Run your first experiment: start/first-run.md
+      - Follow a policy update: package-guide.md
+      - Adapt a task: start/adapt-a-task.md
+  - How learning works:
+      - From rewards to updates: learning/from-rewards-to-updates.md
+      - Choose an objective: learning/choosing-an-objective.md
+      - Use a critic: learning/using-a-critic.md
+  - Running experiments:
+      - Place workers: experiments/placing-workers.md
+      - Read a run: experiments/read-a-run.md
+  - Technical reference:
+      - Reference index: reference.md
+      - Architecture: overview.md
+      - Configuration: configuration.md
+      - Training: training.md
+      - Learning algorithms: algorithms.md
+      - Value functions: value-functions.md
+      - EMA placement: ema-placement.md
+      - Inference: inference.md
+      - Attention: attention.md
+      - Scaling: scaling.md
+      - Elastic execution: elastic-execution.md
+      - Duel protocols: duel-protocols.md
+      - Duel RL: duel-rl.md
+      - Nemotron proof task: nemotron-proof-task.md
+      - Advanced features: advanced.md
+      - Development: development.md
+
+not_in_nav: |
+  /debate-protocols.md

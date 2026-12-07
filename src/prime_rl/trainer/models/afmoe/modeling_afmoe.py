@@ -21,8 +21,9 @@ from transformers.utils import TransformersKwargs
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.layers.attn import (
     flash_attn_3_varlen_func,
-    flash_attn_4_varlen_func,
     flash_attn_varlen_func,
+    load_flash_attn_4_varlen_func,
+    run_batched_varlen_attention,
 )
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
 from prime_rl.trainer.models.layers.mlp import MLP, MLPConfig
@@ -33,7 +34,12 @@ from prime_rl.trainer.models.layers.rotary_emb import (
     RotaryEmbeddingConfig,
     apply_rotary_pos_emb,
 )
-from prime_rl.utils.sequence import get_cu_seqlens_from_position_ids
+from prime_rl.utils.sequence import (
+    PackedSequenceMetadata,
+    get_cu_seqlens_from_position_ids,
+    prepare_decoder_varlen_offsets,
+    validate_batched_varlen_mask,
+)
 
 from .configuration_afmoe import AfmoeConfig
 from .converting_afmoe import (
@@ -183,25 +189,26 @@ class AfmoeFlashAttention(AfmoeAttentionBase):
     _funcs = {
         2: flash_attn_varlen_func,
         3: flash_attn_3_varlen_func,
-        4: flash_attn_4_varlen_func,
     }
 
     def __init__(self, config: AfmoeAttentionConfig, flash_attn_version: int = 4):
         super().__init__(config)
         self._flash_attn_version = flash_attn_version
-        self.func = self._funcs[flash_attn_version]
+        self.func = load_flash_attn_4_varlen_func() if flash_attn_version == 4 else self._funcs[flash_attn_version]
         self._flash_attn_call = self.func
         if self._flash_attn_version == 4:
             self._flash_attn_call = torch._dynamo.disable(self.func)
 
     def _compute_attention(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens, max_seqlen):
         """Run the flash attention kernel. q/k/v are [total_tokens, heads, dim]."""
-        args = [q, k, v, cu_seqlens, cu_seqlens]
-        if self._flash_attn_version != 4:
-            args.extend([max_seqlen, max_seqlen])
+        args = [q, k, v]
         kwargs: dict = {"causal": True}
         if self.sliding_window is not None:
             kwargs["window_size"] = (self.sliding_window - 1, 0)
+        if self._flash_attn_version == 4:
+            kwargs.update(cu_seqlens_q=cu_seqlens, cu_seqlens_k=cu_seqlens)
+        else:
+            args.extend([cu_seqlens, cu_seqlens, max_seqlen, max_seqlen])
         out = self._flash_attn_call(*args, **kwargs)
         if isinstance(out, tuple):
             out = out[0]
@@ -215,7 +222,9 @@ class AfmoeFlashAttention(AfmoeAttentionBase):
         cu_seqlens: torch.LongTensor | None = None,
         max_seqlen: int | None = None,
     ) -> torch.Tensor:
-        return self._compute_attention(query_states[0], key_states[0], value_states[0], cu_seqlens, max_seqlen)
+        return run_batched_varlen_attention(
+            self._compute_attention, query_states, key_states, value_states, cu_seqlens, max_seqlen
+        )
 
     def attn_projections(
         self,
@@ -464,6 +473,7 @@ class AfmoeModel(AfmoePreTrainedModel):
         position_ids: Optional[torch.LongTensor] = None,
         inputs_embeds: Optional[torch.FloatTensor] = None,
         routed_experts: Optional[torch.LongTensor] = None,
+        packing_metadata: PackedSequenceMetadata | None = None,
     ) -> MoeModelOutputWithPast:
         """
         routed_experts (`torch.LongTensor` of shape `(batch_size, sequence_length, num_hidden_layers, num_experts_per_tok)`, *optional*):
@@ -480,9 +490,16 @@ class AfmoeModel(AfmoePreTrainedModel):
 
         use_flash = self.config._attn_implementation in ("flash_attention_2", "flash_attention_3", "fa4")
 
+        if packing_metadata is not None:
+            packing_metadata.validate_shape(inputs_embeds.shape[0], inputs_embeds.shape[1], inputs_embeds.device)
+
+        validate_batched_varlen_mask(attention_mask, inputs_embeds, self.config._attn_implementation)
         if use_flash:
-            cu_seqlens, max_seqlen = get_cu_seqlens_from_position_ids(position_ids)
-            torch._dynamo.mark_dynamic(cu_seqlens, 0)
+            if packing_metadata is None:
+                cu_seqlens, max_seqlen = get_cu_seqlens_from_position_ids(position_ids, inputs_embeds.shape[:2])
+            else:
+                cu_seqlens, max_seqlen = packing_metadata.cu_seqlens, packing_metadata.max_seqlen
+            cu_seqlens = prepare_decoder_varlen_offsets(cu_seqlens, inputs_embeds.shape[0])
             causal_mask_mapping = None
         else:
             cu_seqlens = None
@@ -529,6 +546,8 @@ class AfmoeModel(AfmoePreTrainedModel):
 
 
 class AfmoeForCausalLM(AfmoePreTrainedModel, GenerationMixin):
+    supports_packed_sequence_metadata = True
+
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_rep"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
@@ -573,6 +592,7 @@ class AfmoeForCausalLM(AfmoePreTrainedModel, GenerationMixin):
         token_type_ids: Optional[torch.Tensor] = None,  # will be ignored
         temperature: Optional[torch.Tensor] = None,
         routed_experts: Optional[torch.LongTensor] = None,
+        packing_metadata: PackedSequenceMetadata | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> PrimeLmOutput:
         r"""
@@ -589,6 +609,7 @@ class AfmoeForCausalLM(AfmoePreTrainedModel, GenerationMixin):
 
         outputs: MoeModelOutputWithPast = self.model(
             input_ids=input_ids,
+            packing_metadata=packing_metadata,
             attention_mask=attention_mask,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,

@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 380" width="100%" role="img" aria-labelledby="vc-title vc-desc" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="vc-title">Privileged context goes only to the critic</title>
+  <desc id="vc-desc">A shared prefix of prompt and visible tokens forks to three models. The policy reads the prefix and samples one action, whose tokens and log-probabilities stay fixed. An optional EMA KL reference uses the ordinary policy prefix. The critic reads the same pre-action prefix plus extra critic-only tokens, such as a task hint or the grades of completed sibling rollouts, with the focal rollout's own grade left out. The critic outputs a value that serves only as a baseline for credit on the sampled action.</desc>
+  <defs>
+    <marker id="ah-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2b2a27"/>
+    </marker>
+    <marker id="ah-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#11767c"/>
+    </marker>
+    <marker id="ah-umber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7a5a3a"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="680" height="380" fill="#f7f4ec"/>
+
+  <!-- Shared prefix -->
+  <text x="24" y="146" font-size="22" font-weight="600" fill="#2b2a27">shared prefix</text>
+  <g fill="#ddd7ca" stroke="#2b2a27" stroke-width="1.5">
+    <rect x="24" y="160" width="30" height="30" rx="3"/>
+    <rect x="60" y="160" width="30" height="30" rx="3"/>
+    <rect x="96" y="160" width="30" height="30" rx="3"/>
+    <rect x="132" y="160" width="30" height="30" rx="3"/>
+    <rect x="168" y="160" width="30" height="30" rx="3"/>
+  </g>
+
+  <!-- Fork -->
+  <g fill="none" stroke="#2b2a27" stroke-width="2">
+    <path d="M198,175 H222"/>
+    <path d="M222,175 L246,82" marker-end="url(#ah-ink)"/>
+    <path d="M222,175 H246" marker-end="url(#ah-ink)"/>
+    <path d="M222,175 L246,253" marker-end="url(#ah-ink)"/>
+  </g>
+  <circle cx="222" cy="175" r="4" fill="#2b2a27"/>
+
+  <!-- Policy -->
+  <rect x="250" y="55" width="150" height="50" rx="6" fill="#ffffff" stroke="#11767c" stroke-width="2.5"/>
+  <text x="325" y="88" font-size="23" font-weight="600" fill="#11767c" text-anchor="middle">policy</text>
+  <path d="M400,80 H424" fill="none" stroke="#11767c" stroke-width="2" marker-end="url(#ah-teal)"/>
+  <rect x="428" y="60" width="40" height="40" rx="3" fill="#11767c"/>
+  <text x="448" y="88" font-size="22" font-weight="700" fill="#ffffff" text-anchor="middle">a</text>
+  <text x="484" y="78" font-size="22" fill="#2b2a27">sampled action</text>
+  <text x="484" y="102" font-size="17" fill="#5e5750">sampling log-prob fixed</text>
+
+  <!-- KL reference -->
+  <rect x="250" y="150" width="150" height="50" rx="6" fill="#ffffff" stroke="#6b625a" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="325" y="182" font-size="17" fill="#5e5750" text-anchor="middle">EMA KL reference</text>
+
+  <!-- Critic -->
+  <rect x="250" y="235" width="150" height="60" rx="6" fill="#ffffff" stroke="#2b2a27" stroke-width="2.5"/>
+  <text x="325" y="273" font-size="23" font-weight="600" fill="#2b2a27" text-anchor="middle">critic</text>
+
+  <!-- Critic-only context -->
+  <text x="24" y="278" font-size="22" font-weight="600" fill="#7a5a3a">critic only</text>
+  <g fill="#ecdfcd" stroke="#7a5a3a" stroke-width="1.5" stroke-dasharray="4 3">
+    <rect x="24" y="290" width="30" height="30" rx="3"/>
+    <rect x="60" y="290" width="30" height="30" rx="3"/>
+    <rect x="96" y="290" width="30" height="30" rx="3"/>
+    <rect x="132" y="290" width="30" height="30" rx="3"/>
+    <rect x="168" y="290" width="30" height="30" rx="3"/>
+  </g>
+  <g stroke="#2b2a27" stroke-width="2.5" stroke-linecap="round">
+    <path d="M136,294 L158,316"/>
+    <path d="M158,294 L136,316"/>
+  </g>
+  <path d="M198,305 L246,285" fill="none" stroke="#7a5a3a" stroke-width="2.5" marker-end="url(#ah-umber)"/>
+  <text x="24" y="346" font-size="18" fill="#5e5750">task hint, peers’ grades</text>
+  <text x="24" y="369" font-size="18" fill="#5e5750">own grade left out</text>
+
+  <!-- Value output -->
+  <path d="M400,265 H422" fill="none" stroke="#2b2a27" stroke-width="2" marker-end="url(#ah-ink)"/>
+  <circle cx="448" cy="265" r="22" fill="#ffffff" stroke="#7a5a3a" stroke-width="2.5"/>
+  <text x="448" y="273" font-size="22" font-weight="700" fill="#7a5a3a" text-anchor="middle">V</text>
+  <text x="484" y="260" font-size="22" fill="#2b2a27">value baseline</text>
+  <text x="484" y="284" font-size="18" fill="#5e5750">same pre-action state</text>
+
+  <!-- Baseline to credit -->
+  <path d="M448,243 V108" fill="none" stroke="#11767c" stroke-width="2.5" stroke-dasharray="7 5" marker-end="url(#ah-teal)"/>
+  <text x="462" y="182" font-size="18" font-weight="600" fill="#11767c">credit only</text>
+</svg>

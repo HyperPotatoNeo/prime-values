@@ -17,19 +17,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 
 import torch.distributed as dist
 from torch._utils import _get_available_device_type
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.fsdp import FSDPModule
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.trainer import DEEPEP_RANKS, ModelConfig
+from prime_rl.trainer.qwen3_moe_variants import has_routed_layers, qwen3_moe_impl
 from prime_rl.utils.logger import get_logger
 
-device_type = _get_available_device_type() or "cuda"
-
 __all__ = ["ParallelDims"]
+
+
+def set_hsdp_microbatch_sync(model: FSDPModule, micro_step: int, num_microbatches: int) -> None:
+    """Reduce-scatter every backward, and average shards across replicas on the final backward."""
+    if num_microbatches > 1 and micro_step in (0, num_microbatches - 1):
+        model.set_requires_all_reduce(micro_step == num_microbatches - 1)
 
 
 @dataclass
@@ -40,6 +46,7 @@ class ParallelDims:
     pp: int
     ep: int
     world_size: int
+    mesh_device_type: str | None = field(default=None, kw_only=True)
 
     _world_mesh: DeviceMesh = None
     _submeshes: dict = None
@@ -56,28 +63,29 @@ class ParallelDims:
             self.pp,
             self.ep,
         )
-        for d in (dp_replicate, cp, pp, ep):
-            assert d >= 1, "Parallelism degree should be >= 1, except for dp_shard"
-
-        assert dp_shard == -1 or dp_shard >= 1, " dp_shard must -1 or >=1."
+        if min(dp_replicate, cp, pp, ep, self.world_size) < 1 or (dp_shard != -1 and dp_shard < 1):
+            raise ValueError("World size and parallel degrees must be positive (dp_shard=-1 infers its size)")
         if dp_shard < 0:
             self.dp_shard = dp_shard = self.world_size // (dp_replicate * cp * pp)
-        assert dp_shard >= 1
+        if dp_replicate * dp_shard * cp * pp != self.world_size:
+            raise ValueError(
+                f"Invalid parallel dims: dp_replicate({dp_replicate}) * dp_shard({dp_shard}) * "
+                f"cp({cp}) * pp({pp}) != WORLD_SIZE({self.world_size})"
+            )
 
-        assert dp_replicate * dp_shard * cp * pp == self.world_size, (
-            f"Invalid parallel dims: dp_replicate({dp_replicate}) * dp_shard({dp_shard}) * "
-            f"cp({cp}) * pp({pp}) != WORLD_SIZE({self.world_size})"
-        )
-
-        if ep > 1:
-            # EP would borrow all cp and some dp_shard degree
-            assert ep % cp == 0 and (dp_shard * cp) % ep == 0
+        if ep > 1 and (ep % cp or (dp_shard * cp) % ep):
+            raise ValueError(f"EP degree {ep} must divide the FSDP island {dp_shard * cp} and be a multiple of CP {cp}")
 
     def build_mesh(self) -> DeviceMesh:
         if self.ep > 1:
             return self._build_mesh_with_ep()
         else:
             return self._build_mesh_without_ep()
+
+    @cached_property
+    def device_type(self):
+        # Resolve devices only when a mesh is actually built, never during CPU preflight imports.
+        return self.mesh_device_type or _get_available_device_type() or "cuda"
 
     def _build_mesh_with_ep(self) -> DeviceMesh:
         # With ep, dp_shard and ep are derived submeshes:
@@ -105,7 +113,7 @@ class ParallelDims:
                 names.append(name)
 
         self.logger.info(f"Building {len(dims)}-D device mesh with {names}, {dims}")
-        mesh = init_device_mesh(device_type, dims, mesh_dim_names=names)
+        mesh = init_device_mesh(self.device_type, dims, mesh_dim_names=names)
 
         # Create all the submesh here to ensure all required process groups are
         # initialized:
@@ -144,7 +152,7 @@ class ParallelDims:
             parent = mesh[tuple(["dp_replicate"] + dp_shard_cp_mesh_dim_names)]
             hsdp_tensor = parent.mesh.reshape(self.dp_replicate, -1)
             self._submeshes["hsdp"] = DeviceMesh(
-                device_type, hsdp_tensor, mesh_dim_names=("dp_replicate", "dp_shard_cp")
+                self.device_type, hsdp_tensor, mesh_dim_names=("dp_replicate", "dp_shard_cp")
             )
         else:
             self._submeshes["hsdp"] = self._submeshes["dp_shard_cp"]
@@ -163,7 +171,7 @@ class ParallelDims:
                 names.append(name)
 
         self.logger.info(f"Building {len(dims)}-D device mesh with {names}, {dims}")
-        mesh = init_device_mesh(device_type, dims, mesh_dim_names=names)
+        mesh = init_device_mesh(self.device_type, dims, mesh_dim_names=names)
 
         # Create all the submesh here to ensure all required process groups are
         # initialized:
@@ -197,7 +205,7 @@ class ParallelDims:
             parent = mesh[tuple(["dp_replicate"] + dp_shard_cp_mesh_dim_names)]
             hsdp_tensor = parent.mesh.reshape(self.dp_replicate, -1)
             self._submeshes["hsdp"] = DeviceMesh(
-                device_type, hsdp_tensor, mesh_dim_names=("dp_replicate", "dp_shard_cp")
+                self.device_type, hsdp_tensor, mesh_dim_names=("dp_replicate", "dp_shard_cp")
             )
         else:
             self._submeshes["hsdp"] = self._submeshes["dp_shard_cp"]
@@ -260,60 +268,102 @@ class ParallelDims:
 
     @cached_property
     def seq_len_divisor(self):
-        # Context Parallel requires that seq_len be divisible by 2 * CP degree,
-        # when load balancing is enabled (by default).
-        # https://github.com/pytorch/pytorch/blob/4f62dcc/torch/distributed/tensor/experimental/_attention.py#L1246
-        return self.cp * 2
+        # Both Ulysses and the llama3 ring adapter use equal contiguous token shards.
+        return self.cp
 
     @cached_property
     def logger(self):
         return get_logger()
 
 
-def _is_moe_model(config: ModelConfig) -> bool:
-    """Return True if the model has MoE layers, by loading its HuggingFace config."""
+def _native_ep_experts(config: ModelConfig) -> int:
+    """Read the routed expert count for backbones that use the native EP dispatcher."""
     from transformers import AutoConfig
 
+    from prime_rl.utils.olmicro_config import register_olmicro_config
+
+    register_olmicro_config()
     model_config = AutoConfig.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
-    return hasattr(model_config, "num_experts") or hasattr(model_config, "n_routed_experts")
+    text = model_config.get_text_config()
+    if model_config is not text and model_config.model_type != "qwen3_5_moe":
+        return 0  # Only this composite has a native expert dispatcher.
+    # Match the native decoder layer constructors, including debug truncation.
+    family = text.model_type
+    count_field = {
+        "afmoe": "num_experts",
+        "glm4_moe": "n_routed_experts",
+        "glm_moe_dsa": "n_routed_experts",
+        "laguna": "num_experts",
+        "minimax_m2": "num_local_experts",
+        "nemotron_h": "n_routed_experts",
+        "qwen3_5_moe_text": "num_experts",
+        "qwen3_moe": "num_experts",
+    }.get(family)
+    if count_field is None:
+        return 0
+
+    layers = text.num_hidden_layers
+    if config.debug.num_layers is not None:
+        layers = min(layers, config.debug.num_layers)
+    if layers <= 0:
+        return 0
+    match family:
+        case "afmoe":
+            routed = layers > text.num_dense_layers
+        case "glm4_moe" | "glm_moe_dsa":
+            routed = layers > text.first_k_dense_replace
+        case "laguna":
+            routed = "sparse" in text.mlp_layer_types[:layers]
+        case "nemotron_h":
+            routed = "moe" in text.layers_block_type[:layers]
+        case "qwen3_moe":
+            routed = qwen3_moe_impl(text, config, attn=config.attn) == "custom" and has_routed_layers(text, config)
+        case _:  # MiniMax-M2 and Qwen3.5-MoE route every decoder layer.
+            routed = True
+    return (getattr(text, count_field, 0) or 0) if routed else 0
 
 
-def resolve_ep(config: ModelConfig) -> None:
+class ExpertParallelTopologyError(ValueError):
+    """A trainer-owned rejection of the requested expert mesh."""
+
+
+def resolve_ep(config: ModelConfig, *, world_size: int | None = None) -> None:
     """Resolve ``ep="auto"`` in-place to a concrete integer.
 
-    For MoE models, resolves to ``min(fsdp_island_size, 8)`` where
-    ``fsdp_island_size = world_size // dp_replicate``. For non-MoE
-    models, resolves to 1 (no-op).
+    Fit complete expert groups into each FSDP island and CP group.
     """
+    if world_size is not None and (type(world_size) is not int or world_size < 1):
+        raise ExpertParallelTopologyError("world_size must be a positive integer")
     if config.ep != "auto":
         return
 
-    # EP requires the custom implementation; skip auto-resolution for HF impl
-    if config.impl not in ("custom", "auto"):
-        config.ep = 1
-        get_logger().info(f"EP auto: impl='{config.impl}' does not support EP, resolving ep=1")
-        return
-
-    world_size = dist.get_world_size()
-
-    if not _is_moe_model(config):
-        config.ep = 1
-        get_logger().info("EP auto: model is not MoE, resolving ep=1")
-        return
-
-    dp_replicate = config.dp_replicate
-    fsdp_island_size = world_size // dp_replicate  # pp is always 1
-    resolved_ep = min(fsdp_island_size, 8)
-
-    config.ep = resolved_ep
-    get_logger().info(f"EP auto: world_size={world_size}, dp_replicate={dp_replicate} -> resolved ep={resolved_ep}")
-
-    if config.ep_comm_backend != "torch" and config.ep <= 1:
-        raise ValueError(
-            f"model.ep_comm_backend='{config.ep_comm_backend}' requires ep > 1, "
-            f"but auto-resolved ep=1 (world_size={world_size}). "
-            "Set ep explicitly or use ep_comm_backend='torch'."
+    if world_size is None:
+        world_size = dist.get_world_size()
+    if world_size % (config.dp_replicate * config.cp):
+        raise ExpertParallelTopologyError(
+            f"world_size={world_size} must be divisible by dp_replicate={config.dp_replicate} * cp={config.cp}"
         )
+    island = world_size // config.dp_replicate
+    experts = _native_ep_experts(config) if config.impl != "hf" and island > 1 else 0
+    candidates = range(min(8, island, experts), 1, -1)
+    degree = next(
+        (
+            n
+            for n in candidates
+            if island % n == 0
+            and experts % n == 0
+            and n % config.cp == 0
+            and (config.ep_comm_backend == "torch" or n in DEEPEP_RANKS)
+        ),
+        1,
+    )
+    if config.ep_comm_backend != "torch" and degree == 1:
+        raise ExpertParallelTopologyError(
+            f"model.ep_comm_backend='{config.ep_comm_backend}' requires ep > 1 on a native expert model; "
+            f"auto resolved ep=1 (impl={config.impl}, world_size={world_size}, cp={config.cp})"
+        )
+    config.ep = degree
+    get_logger().info(f"EP auto: world_size={world_size}, dp_replicate={config.dp_replicate} -> resolved ep={degree}")
 
 
 def get_parallel_dims(config: ModelConfig, seq_len: int | None = None) -> ParallelDims:

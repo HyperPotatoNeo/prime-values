@@ -1,5 +1,7 @@
+import os
 import pickle
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -11,11 +13,29 @@ import torch.distributed.distributed_c10d as c10d
 from prime_rl.configs.trainer import LoRAConfig
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.pathing import get_all_ckpt_steps, get_stable_ckpt_steps
+from prime_rl.utils.pathing import (
+    adapter_checkpoint_lock,
+    discovery_error_header,
+    get_all_ckpt_steps,
+    get_committed_adapter_steps,
+    write_shared_checkpoint_file,
+)
 
 if TYPE_CHECKING:
     from prime_rl.configs.orchestrator import OrchestratorConfig
     from prime_rl.trainer.models.layers.lora import MultiLoRALinear
+
+
+@dataclass(frozen=True)
+class AdapterAdmission:
+    steps: tuple[int, ...]
+    staging_id: str
+    control_revision: tuple[int, int, int] | None
+
+
+def control_revision(path: Path):
+    stat = path.stat()
+    return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
 
 
 @dataclass
@@ -23,6 +43,37 @@ class Progress:
     step: int = 1
     total_tokens: int = 0
     total_samples: int = 0
+    binary_prefix_policy: str | None = None
+    judge_prefix_sharing: bool | None = None
+
+    def resolve_judge_prefix_sharing(self, request, *, restored: bool) -> bool:
+        if type(request) is bool:
+            enabled = request
+        elif restored:
+            enabled = self.judge_prefix_sharing is True
+        else:
+            enabled = request == "auto"
+        # Omission is the historical dense policy. Persist only enrollment,
+        # independently of whether this allocation has qualifying hardware.
+        self.judge_prefix_sharing = True if enabled else None
+        return enabled
+
+    def checkpoint_fields(self):
+        fields = asdict(self)
+        if self.binary_prefix_policy is None:
+            fields.pop("binary_prefix_policy")
+        if self.judge_prefix_sharing is None:
+            fields.pop("judge_prefix_sharing")
+        return fields
+
+    def bind_checkpoint_fields(self, metadata):
+        # DCP loads only fields in its destination template. Historical progress contains three counters.
+        self.binary_prefix_policy = (
+            "qualified" if "app.progress.binary_prefix_policy" in metadata.state_dict_metadata else None
+        )
+        self.judge_prefix_sharing = (
+            True if "app.progress.judge_prefix_sharing" in metadata.state_dict_metadata else None
+        )
 
 
 class MultiRunManager:
@@ -56,12 +107,15 @@ class MultiRunManager:
         self.world = get_world()
         # Track id_2_idx state at last synchronize_state to calculate diffs
         self._last_synced_id_2_idx: dict[str, int] = {}
+        self.adapter_admissions: dict[int, AdapterAdmission] = {}
+        self._checkpoint_leases = {}  # master-only advisory leases for admitted checkpointed adapters
 
         # Store modules with their FQN prefixes for parameter management
         self._modules: list[tuple[str, "MultiLoRALinear"]] = []
 
         # Optional conversion applied to adapter state dicts (e.g. PrimeRL -> HF key rename)
         self._adapter_state_dict_converter: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None
+        self.elastic_lifecycle = None
 
         # Initialize lora globals on device so runs.* ARE the global tensors
         from prime_rl.trainer.models.layers.lora import (
@@ -223,6 +277,9 @@ class MultiRunManager:
         Returns None if config doesn't exist, fails to parse, or fails validation.
         Writes error to config dir for orchestrator to consume.
         """
+        if self.elastic_lifecycle is not None:
+            idx = self.id_2_idx.get(run_id)
+            return self.config.get(idx)
         config_path = self.output_dir / run_id / "control" / "orch.toml"
         config_dir = config_path.parent
         error_path = config_dir / "config_validation_error.txt"
@@ -231,18 +288,45 @@ class MultiRunManager:
             self.logger.error(f"Run {run_id}: No orchestrator config found at {config_path}")
             return None
 
+        discovery = None
+
+        def reject(reason: str) -> None:
+            if discovery is None:
+                self.logger.error(f"Run {run_id}: {reason}")
+                return
+            try:
+                if config_path.read_bytes() != discovery:
+                    return
+                diagnostic = f"{discovery_error_header(discovery)}\n{reason}".encode()
+                if error_path.is_file() and error_path.read_bytes() == diagnostic:
+                    return
+                write_shared_checkpoint_file(error_path, diagnostic)
+            except FileNotFoundError:
+                return  # The tenant was removed during validation.
+            self.logger.error(f"Run {run_id}: {reason}")
+
         try:
             with open(config_path, "rb") as f:
-                config_dict = tomli.load(f)
+                source = os.fstat(f.fileno())
+                discovery = f.read()
+            config_dict = tomli.loads(discovery.decode())
 
             from prime_rl.configs.orchestrator import OrchestratorConfig
 
             config = OrchestratorConfig(**config_dict)
         except Exception as e:
-            if error_path.parent.exists():
-                with open(error_path, "w") as f:
-                    f.write(f"Error parsing orchestrator config:\n{str(e)}\n")
-            self.logger.error(f"Run {run_id}: Error parsing orchestrator config: {e}")
+            reject(f"Error parsing orchestrator config:\n{e}\n")
+            return None
+
+        if config.ckpt is not None and (self.max_runs > 1) != (config.ckpt.attempt_id is not None):
+            reason = (
+                "Shared adapter checkpoints require a matching orchestrator with ckpt.shared_adapter = true. "
+                "Restart this producer with the current runtime."
+                if self.max_runs > 1
+                else "This single-run trainer requires ordinary checkpoints. Set ckpt.shared_adapter = false "
+                "and use a run directory with ordinary checkpoint history."
+            )
+            reject(reason)
             return None
 
         # Run registered validation hooks
@@ -254,17 +338,41 @@ class MultiRunManager:
                 is_valid = False
                 error_message = f"Validation hook {hook_name} crashed: {e}"
             if not is_valid:
-                self.logger.error(f"Run {run_id}: {error_message}")
-                if error_path.parent.exists():
-                    with open(error_path, "w") as f:
-                        f.write(f"{error_message}\n")
+                reject(f"{error_message}\n")
                 return None
 
         # Config is valid, remove any stale error file
-        if error_path.exists():
-            error_path.unlink()
+        if error_path.exists() and os.path.samestat(source, config_path.stat()):
+            error_path.unlink(missing_ok=True)
 
         return config
+
+    def bind_elastic_run(self, lifecycle) -> None:
+        """Bind one retained orchestrator before checkpoint load; never rediscover/reset it."""
+        if self.max_runs != 1 or self.id_2_idx:
+            raise ValueError("Elastic binding requires one previously unbound run")
+        import json
+
+        from prime_rl.configs.orchestrator import OrchestratorConfig
+
+        path = lifecycle.context.path("orchestrator_config")
+        if path.suffix == ".json":
+            with path.open() as handle:
+                config = OrchestratorConfig(**json.load(handle))
+        else:
+            with path.open("rb") as handle:
+                config = OrchestratorConfig(**tomli.load(handle))
+        for hook in self._config_validation_hooks:
+            valid, reason = hook(config)
+            if not valid:
+                raise ValueError(f"Elastic orchestrator binding rejected: {reason}")
+        self.elastic_lifecycle = lifecycle
+        self._create_run_data("run_default", 0, config)
+        self.progress[0].step = lifecycle.completed_step + 1
+        self._create_run_hooks(0, "run_default")
+        for hook in self._discovered_hooks:
+            hook(0, "run_default", config)
+        self._last_synced_id_2_idx = dict(self.id_2_idx)
 
     # =========================================================================
     # Internal Run Data Helpers
@@ -283,9 +391,9 @@ class MultiRunManager:
             self.progress[new_id].step = 1
         elif config.ckpt.resume_step == -1:
             ckpt_dir = self.get_run_dir(new_id) / "checkpoints"
-            # In multi-run, the trainer writes STABLE after saving LoRA weights to the run's checkpoint dir.
+            # Shared adapter checkpoints also require the matching orchestrator cursor.
             # In single-run, only the orchestrator writes checkpoints here (trainer has its own dir), so no STABLE exists.
-            steps = get_stable_ckpt_steps(ckpt_dir) if self.max_runs > 1 else get_all_ckpt_steps(ckpt_dir)
+            steps = get_committed_adapter_steps(ckpt_dir) if self.max_runs > 1 else get_all_ckpt_steps(ckpt_dir)
             self.progress[new_id].step = max(steps) + 1 if steps else 1
         else:
             self.progress[new_id].step = config.ckpt.resume_step + 1
@@ -295,6 +403,11 @@ class MultiRunManager:
 
     def _delete_run_data(self, deleted_run: str, deleted_idx: int) -> None:
         """Update data structures for a deleted run (internal cleanup only, no hooks)."""
+        self.adapter_admissions.pop(deleted_idx, None)
+        lease = self._checkpoint_leases.pop(deleted_run, None)
+        if lease is not None:
+            lease.close()
+        self.ready_to_update[deleted_idx] = False
         del self.progress[deleted_idx]
         if deleted_idx in self.config:
             del self.config[deleted_idx]
@@ -307,9 +420,10 @@ class MultiRunManager:
         del self.idx_2_id[deleted_idx]
         del self.id_2_idx[deleted_run]
 
-    def _create_run_hooks(self, new_id: int, new_run: str) -> None:
+    def _create_run_hooks(self, new_id: int, new_run: str, *, reset_parameters=True) -> None:
         """Reset parameters and call creation hooks for a run."""
-        self.reset_run_parameters(new_id)
+        if reset_parameters:
+            self.reset_run_parameters(new_id)
         for hook in self._creation_hooks:
             hook(new_id, new_run)
 
@@ -341,16 +455,16 @@ class MultiRunManager:
             self.logger.warning(f"Run index {idx} not found, cannot evict")
             return
 
-        run_id = self.idx_2_id[idx]
+        self._evict_run_id(self.idx_2_id[idx], reason)
+
+    def _evict_run_id(self, run_id: str, reason: str) -> None:
         run_dir = self.output_dir / run_id
         config_dir = run_dir / "control"
         config_dir.mkdir(parents=True, exist_ok=True)
 
-        evicted_path = config_dir / "evicted.txt"
-        with open(evicted_path, "w") as f:
-            f.write(reason)
+        write_shared_checkpoint_file(config_dir / "evicted.txt", reason.encode())
 
-        self.logger.warning(f"Evicted run {run_id} (idx={idx}): {reason}")
+        self.logger.warning(f"Evicted run {run_id}: {reason}")
 
     def discover_runs(self) -> None:
         """Detect run changes and update data structures (master only). Must be followed by synchronize_state().
@@ -359,12 +473,38 @@ class MultiRunManager:
         and updates internal data structures. Hooks and parameter resets for all ranks
         are deferred to synchronize_state().
         """
+        if self.elastic_lifecycle is not None:
+            return
         if not self.world.is_master:
             raise RuntimeError("discover_runs() must only be called on the master rank")
-        run_ids = {run_path.stem for run_path in self.output_dir.glob("run_*")}
-
-        # Filter out evicted runs
-        evicted_runs = {run_id for run_id in run_ids if (self.output_dir / run_id / "control" / "evicted.txt").exists()}
+        try:
+            run_ids = {p.name for p in self.output_dir.iterdir() if p.name.startswith("run_") and p.is_dir()}
+            evicted_runs = {
+                run_id for run_id in run_ids if (self.output_dir / run_id / "control" / "evicted.txt").exists()
+            }
+        except OSError as error:
+            self.logger.warning(f"Retrying run discovery: {error}")
+            return
+        # Older or incompatible producers do not participate in the lease protocol.
+        # Detect replacement of their discovery file before receiving another batch.
+        for run_id in self._checkpoint_leases.keys() & (run_ids - evicted_runs):
+            binding = self.adapter_admissions[self.id_2_idx[run_id]].control_revision
+            if binding is None:
+                continue
+            try:
+                current = control_revision(self.output_dir / run_id / "control/orch.toml")
+            except OSError as error:
+                self.logger.warning(f"Cannot verify adapter discovery for {run_id}: {error}")
+                continue
+            if binding != current:
+                try:
+                    self._evict_run_id(
+                        run_id,
+                        "An active adapter's orchestrator configuration was replaced. Stop this tenant and resume its last joint STABLE checkpoint in a fresh run_<id>.",
+                    )
+                except OSError as error:
+                    self.logger.error(f"Could not persist the eviction for {run_id}: {error}")
+                evicted_runs.add(run_id)
         run_ids = run_ids - evicted_runs
 
         deleted_runs = self.id_2_idx.keys() - run_ids
@@ -381,14 +521,40 @@ class MultiRunManager:
             try:
                 new_id = next(iter(self.unused_idxs))
 
+                path = self.output_dir / new_run / "control/orch.toml"
+                revision = control_revision(path) if self.max_runs > 1 and path.is_file() else None
                 config = self.get_orchestrator_config(new_run)
                 if config is None:
                     continue
 
+                if self.max_runs > 1 and config.ckpt is not None:
+                    from prime_rl.trainer.multi_ckpt import admit_adapter_checkpoint
+
+                    try:
+                        lease, admission = admit_adapter_checkpoint(
+                            self.output_dir / new_run,
+                            config.ckpt,
+                            self.world.world_size,
+                            dict(self.get_named_parameters_for_run(new_id)),
+                            revision,
+                        )
+                        self._checkpoint_leases[new_run] = lease
+                        self.adapter_admissions[new_id] = admission
+                    except OSError as error:
+                        self.logger.warning(f"Retrying checkpoint discovery for {new_run}: {error}")
+                        continue
+                    except ValueError as error:
+                        # Record this tenant's rejection before the packer sees its slot.
+                        with adapter_checkpoint_lock(self.output_dir / new_run, read_only=True):
+                            if revision is None or control_revision(path) == revision:
+                                self._evict_run_id(new_run, str(error))
+                        continue
                 self._create_run_data(new_run, new_id, config)
                 # Call discovered hooks (master only) after data setup
                 for hook in self._discovered_hooks:
                     hook(new_id, new_run, config)
+            except OSError as error:
+                self.logger.warning(f"Retrying discovery for {new_run}: {error}")
             except StopIteration:
                 continue
 
@@ -410,6 +576,11 @@ class MultiRunManager:
                 "ready_to_update": self.ready_to_update,
                 "scaling_factors": self.scaling_factors.cpu(),
                 "new_configs": new_configs,
+                "new_admissions": {
+                    self.id_2_idx[run]: self.adapter_admissions[self.id_2_idx[run]]
+                    for run in new_runs
+                    if self.id_2_idx[run] in self.adapter_admissions
+                },
                 "progress": self.progress,
             }
             self.store.set("runs", pickle.dumps(sync_data))
@@ -424,8 +595,6 @@ class MultiRunManager:
         else:
             sync_data: dict = pickle.loads(self.store.get("runs"))
             new_id_2_idx: dict[str, int] = sync_data["id_2_idx"]
-            self.ready_to_update = sync_data["ready_to_update"]
-            self.scaling_factors.copy_(sync_data["scaling_factors"])
             new_configs: dict[str, "OrchestratorConfig"] = sync_data["new_configs"]
             master_progress: dict[int, Progress] = sync_data["progress"]
 
@@ -439,11 +608,14 @@ class MultiRunManager:
                 deleted_idx = deleted_run_idxs[deleted_run]
                 self._delete_run_data(deleted_run, deleted_idx)
 
+            self.adapter_admissions.update(sync_data["new_admissions"])
             for new_run in new_runs:
                 new_id = new_id_2_idx[new_run]
                 self._create_run_data(new_run, new_id, new_configs[new_run])
 
-            # Sync progress from master
+            # A deleted slot may already have been reused and packed on master.
+            self.ready_to_update = sync_data["ready_to_update"]
+            self.scaling_factors.copy_(sync_data["scaling_factors"])
             self.progress = master_progress
 
         # Call deletion hooks on all ranks
@@ -451,7 +623,7 @@ class MultiRunManager:
             deleted_idx = deleted_run_idxs[deleted_run]
             self._delete_run_hooks(deleted_idx, deleted_run)
 
-        for new_run in new_runs:
+        for new_run in sorted(new_runs):
             new_id = self.id_2_idx[new_run]
             self._create_run_hooks(new_id, new_run)
 
@@ -483,6 +655,17 @@ class MultiRunManager:
 
 # Singleton instance of MultiRunManager
 _MULTI_RUN_MANAGER: MultiRunManager | None = None
+
+
+@contextmanager
+def isolated_multi_run_manager():
+    """Release temporary validation models and restore the caller's run manager on exit."""
+    global _MULTI_RUN_MANAGER
+    previous = _MULTI_RUN_MANAGER
+    try:
+        yield
+    finally:
+        _MULTI_RUN_MANAGER = previous
 
 
 def get_multi_run_manager() -> MultiRunManager:

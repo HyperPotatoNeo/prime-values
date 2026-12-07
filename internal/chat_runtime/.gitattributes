@@ -1,0 +1,2 @@
+# Preserve the genuine upstream bundle's exact trailing newline bytes.
+chat.py whitespace=-blank-at-eof

@@ -7,9 +7,8 @@
 # set to 0.1. Each term is pass_rate-scaled and normalized by the group's own max before the GRPO
 # baseline subtraction.
 #
-# 2 train + 4 infer nodes. Trainer uses cp=8 (ulysses) plus
-# the memory improvements from the GLM-5.1 prod run (research-prod rlm5/prod.toml): LM-head token
-# chunking, activation checkpointing (freq=1) + activation offloading (max_inflight=1), optimizer
+# 2 train + 4 infer nodes. The trainer uses cp=8 (ulysses), LM-head token
+# chunking, activation checkpointing (freq=1), activation offloading (max_inflight=1), optimizer
 # CPU offload, and skip-gather / skip-optimizer checkpointing. Derived from
 # configs/debug/v1/scaleswe.toml + GLM-4.5-Air model settings from the int5 opencode configs.
 
@@ -24,7 +23,7 @@ TRITON_CACHE_DIR = "/tmp/triton-cache-$USER-$SLURM_JOB_ID"
 [slurm]
 job_name = "glm45air-swe"
 project_dir = "."
-partition = "all"
+# Set partition to the Slurm partition for your deployment.
 # Clean up this run's orphaned prime sandboxes before launch (label == SLURM job name).
 pre_run_command = 'timeout 120 prime sandbox delete --label "$SLURM_JOB_NAME" -y || true'
 

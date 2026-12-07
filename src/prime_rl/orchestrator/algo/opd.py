@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from prime_rl.configs.algorithm import OPDAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm
+from prime_rl.utils.async_utils import wait_for_scoring
 from prime_rl.utils.client import StaticInferencePool
 
 if TYPE_CHECKING:
@@ -28,6 +29,7 @@ class OPDAlgorithm(Algorithm):
 
     def __init__(self, config: OPDAlgoConfig, policy_pool: InferencePool):
         super().__init__(config, policy_pool)
+        self.pending_reference_cleanup: set[asyncio.Future] = set()
         self.teacher = config.teacher
         self.teacher_pool: StaticInferencePool | None = None  # static teacher endpoint, connected in setup()
 
@@ -44,4 +46,7 @@ class OPDAlgorithm(Algorithm):
         async def score_sample(sample: TrainingSample) -> None:
             sample.ref_logprobs = await pool.score(list(sample.token_ids))
 
-        await asyncio.gather(*(score_sample(sample) for sample in rollout.samples))
+        await wait_for_scoring(
+            [asyncio.create_task(score_sample(sample)) for sample in rollout.samples],
+            reference_cleanup=self.pending_reference_cleanup,
+        )

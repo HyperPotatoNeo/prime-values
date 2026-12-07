@@ -35,4 +35,3 @@ group_size = 4
 [trainer] # Default trainer config
 
 [inference] # Default inference config
-

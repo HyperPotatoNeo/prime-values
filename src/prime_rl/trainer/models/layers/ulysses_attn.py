@@ -20,7 +20,7 @@ all-to-all is purely on Q/K/V tensors, so this works out of the box with
 softmax flash-attn, linear attention, mamba, etc., without rewriting kernels.
 
 Constraints:
-- cp_size must divide both num_attention_heads and num_key_value_heads.
+- cp_size must divide num_attention_heads. KV heads are repeated only as needed.
 - Sequence length must be divisible by cp_size.
 """
 
@@ -28,7 +28,8 @@ from __future__ import annotations
 
 import torch
 import torch.distributed as dist
-import torch.distributed.nn.functional as dist_nn
+
+from prime_rl.trainer.packed_ulysses import ulysses_flash_attn_varlen_func
 
 # Populated by `update_ulysses_params` before each forward pass. Mirrors
 # ring_flash_attn's DATA_PARAMS pattern so the patched attention path can
@@ -39,89 +40,6 @@ ULYSSES_PARAMS: dict = {}
 def update_ulysses_params(cu_seqlens: torch.Tensor, max_seqlen: int) -> None:
     ULYSSES_PARAMS["cu_seqlens"] = cu_seqlens
     ULYSSES_PARAMS["max_seqlen"] = int(max_seqlen)
-
-
-def _all_to_all_seq_to_head(t: torch.Tensor, cp_size: int, cp_group: dist.ProcessGroup) -> torch.Tensor:
-    """Redistribute [S_local, H, D] -> [S_global, H_local, D].
-
-    Splits the head dim into cp_size groups and exchanges them so each rank
-    ends up with the full sequence but only H/cp_size heads. Differentiable.
-    """
-    s_local, h, d = t.shape
-    assert h % cp_size == 0, f"num_heads ({h}) must be divisible by cp_size ({cp_size})"
-    h_local = h // cp_size
-
-    # [S_local, cp_size, H_local, D] -> [cp_size, S_local, H_local, D]
-    t = t.reshape(s_local, cp_size, h_local, d).transpose(0, 1).contiguous()
-    output = torch.empty_like(t)
-    out = dist_nn.all_to_all_single(output, t, group=cp_group)
-    # out[i] is the chunk that source-rank i had at position my_rank, i.e.
-    # source-rank i's local sequence shard for *my* head slice.
-    return out.reshape(cp_size * s_local, h_local, d)
-
-
-def _all_to_all_head_to_seq(t: torch.Tensor, cp_size: int, cp_group: dist.ProcessGroup) -> torch.Tensor:
-    """Inverse of `_all_to_all_seq_to_head`: [S_global, H_local, D] -> [S_local, H, D]."""
-    s_global, h_local, d = t.shape
-    assert s_global % cp_size == 0
-    s_local = s_global // cp_size
-    h = h_local * cp_size
-
-    t = t.reshape(cp_size, s_local, h_local, d).contiguous()
-    output = torch.empty_like(t)
-    out = dist_nn.all_to_all_single(output, t, group=cp_group)
-    # out[s']: original chunk for sequence-rank s' (which now becomes head-rank s').
-    return out.transpose(0, 1).contiguous().reshape(s_local, h, d)
-
-
-def ulysses_flash_attn_varlen_func(
-    flash_fn,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    cu_seqlens_q: torch.Tensor,
-    cu_seqlens_k: torch.Tensor,
-    max_seqlen_q: int,
-    max_seqlen_k: int,
-    causal: bool,
-    cp_group: dist.ProcessGroup,
-    cp_size: int,
-    flash_attn_version: int = 2,
-    window_size: tuple[int, int] = (-1, -1),
-    softmax_scale: float | None = None,
-    dropout_p: float = 0.0,
-    deterministic: bool | None = None,
-) -> torch.Tensor:
-    """Run varlen flash attention under Ulysses CP.
-
-    `cu_seqlens_*` and `max_seqlen_*` describe the *full* (un-sharded) sequence,
-    because after the seq->head all-to-all each rank holds the full sequence.
-    """
-    q = _all_to_all_seq_to_head(q, cp_size, cp_group)
-    k = _all_to_all_seq_to_head(k, cp_size, cp_group)
-    v = _all_to_all_seq_to_head(v, cp_size, cp_group)
-
-    kwargs: dict = {"causal": causal}
-    if window_size != (-1, -1):
-        kwargs["window_size"] = window_size
-    if softmax_scale is not None:
-        kwargs["softmax_scale"] = softmax_scale
-    if dropout_p:
-        kwargs["dropout_p"] = dropout_p
-    if deterministic is not None:
-        kwargs["deterministic"] = deterministic
-
-    if flash_attn_version == 4:
-        # FA4 takes cu_seqlens as keyword args (qv positional collides otherwise).
-        kwargs["cu_seqlens_q"] = cu_seqlens_q
-        kwargs["cu_seqlens_k"] = cu_seqlens_k
-        out = flash_fn(q, k, v, **kwargs)
-    else:
-        out = flash_fn(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, **kwargs)
-    if isinstance(out, tuple):
-        out = out[0]
-
-    return _all_to_all_head_to_seq(out, cp_size, cp_group)
 
 
 def substitute_ulysses_attn(
@@ -179,6 +97,7 @@ def substitute_ulysses_attn(
 
     from prime_rl.trainer.models.layers.attn import FlashAttention
 
+    _ulysses_compute_attention.requires_single_row = True
     FlashAttention._compute_attention = _ulysses_compute_attention
 
     from prime_rl.trainer.models.afmoe.modeling_afmoe import AfmoeFlashAttention
@@ -226,9 +145,8 @@ def substitute_hf_ulysses_attn(process_group: dist.ProcessGroup) -> None:
         cu_seqlens = ULYSSES_PARAMS["cu_seqlens"]
         max_seqlen = ULYSSES_PARAMS["max_seqlen"]
 
-        window_size = (-1, -1)
-        if sliding_window is not None and key_states.shape[1] > sliding_window:
-            window_size = (sliding_window, sliding_window)
+        # The kernel sees all sequence shards. A window of W includes the query token.
+        window_size = (sliding_window - 1, 0) if sliding_window is not None else (-1, -1)
 
         out = ulysses_flash_attn_varlen_func(
             flash_attn_varlen_func,

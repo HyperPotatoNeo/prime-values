@@ -12,7 +12,7 @@ import torch.distributed as dist
 from torch.distributed.fsdp import FSDPModule
 
 from prime_rl.configs.trainer import ModelConfig
-from prime_rl.configs.value import ValueFunctionConfig
+from prime_rl.configs.value import ValueFunctionConfig, validate_trainer_placed_value_architecture
 from prime_rl.trainer.model import value_model_supports_packing
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import get_logger
@@ -45,14 +45,11 @@ def validate_colocated_model(config: ModelConfig) -> None:
         raise ValueError("trainer-placed value evaluation does not support DeepEP")
     from transformers import AutoConfig
 
+    from prime_rl.utils.olmicro_config import register_olmicro_config
+
+    register_olmicro_config()
     model_config = AutoConfig.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
-    text_config = model_config.get_text_config() if hasattr(model_config, "get_text_config") else model_config
-    if any(
-        getattr(candidate, field, None)
-        for candidate in (model_config, text_config)
-        for field in ("num_experts", "n_routed_experts", "num_local_experts", "num_experts_per_tok")
-    ):
-        raise ValueError("trainer-placed value evaluation does not support MoE models")
+    validate_trainer_placed_value_architecture(model_config)
     if config.ep != 1:
         raise ValueError("trainer-placed value evaluation does not support expert parallelism")
 

@@ -1,0 +1,108 @@
+[build-system]
+requires = ["maturin @ https://files.pythonhosted.org/packages/0a/dc/e77f490557cb5e045a75c3d18a7965425ac576235c970dfff4d903eb2c74/maturin-1.16.0-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.musllinux_1_1_x86_64.whl#sha256=837db2f4d93d4899c3ac393fb3cc9eebf35b6002336e5d574f4a4fb6c49fe283", "cmake @ https://files.pythonhosted.org/packages/7e/d5/664ea06d01864f25d6067f09fa218404e4d588edd5e495135ac91429fecb/cmake-4.4.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=f773a0544c66370408f451acd487c2c643b0dfebb48c5d64f3638bc1bb820238"]
+build-backend = "backend"
+backend-path = ["."]
+
+[project]
+name = "outlines_core"
+authors= [{name = "Outlines Developers"}]
+description = "Structured Text Generation in Rust"
+requires-python = ">=3.8"
+license = {text = "Apache-2.0"}
+keywords=[
+    "machine learning",
+    "deep learning",
+    "language models",
+    "structured generation",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+version = "0.2.14+proximax.tls1"
+
+[project.optional-dependencies]
+test = [
+    "pre-commit",
+    "pydantic",
+    "pytest",
+    "pytest-benchmark",
+    "pytest-cov",
+    "pytest-mock",
+    "coverage[toml]>=5.1",
+    "diff-cover",
+    "numpy",
+    "torch",
+    "numba",
+    "scipy",
+    "asv",
+    "psutil",
+    "maturin[patchelf]",
+]
+
+[project.urls]
+homepage = "https://github.com/dottxt-ai/outlines-core"
+documentation = "https://dottxt-ai.github.io/outlines-core/"
+repository = "https://github.com/dottxt-ai/outlines-core"
+
+[project.readme]
+file="README.md"
+content-type = "text/markdown"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+    "error",
+    "ignore::pydantic.warnings.PydanticDeprecatedSince20",
+    "ignore::UserWarning",
+    "ignore::DeprecationWarning",
+]
+addopts = [
+    "--import-mode=importlib"
+]
+
+ignore_missing_imports = true
+
+[tool.coverage.run]
+omit = [
+    "tests/*",
+]
+branch = true
+relative_files = true
+
+[tool.coverage.report]
+omit = [
+    "tests/*",
+]
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "\\.\\.\\.",
+]
+show_missing = true
+
+[tool.diff_cover]
+compare_branch = "origin/main"
+diff_range_notation = ".."
+
+[tool.maturin]
+locked = true
+frozen = true
+compatibility = "linux"
+features = ["python-bindings"]
+
+[tool.uv]
+cache-keys = [
+    { file = "**/*" },
+    { file = "../sources.json" },
+    { file = "../toolchain.json" },
+    { file = "../prepare.py" },
+    { file = "../verify.py" },
+    { file = "../maturin_backend.py" },
+    { env = "PRIME_NATIVE_TLS_PROFILE" },
+]

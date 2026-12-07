@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from itertools import cycle
 
 import httpx
 import msgspec
@@ -16,7 +15,14 @@ _RESPONSE_GRACE_SECONDS = 5.0
 class ValueEvaluatorClient:
     def __init__(self, config: ValueEvaluatorConfig):
         self.config = config
-        self._urls = cycle(url.rstrip("/") for url in config.base_url)
+        self._urls = tuple(url.rstrip("/") for url in config.base_url)
+        if not self._urls:
+            raise ValueError("value evaluator requires at least one endpoint")
+        self._next_url = 0
+        self._endpoint_usage: dict[str, tuple[int, int]] = dict.fromkeys(self._urls, (0, 0))
+        self._inflight: dict[asyncio.Task[httpx.Response], tuple[str, int]] = {}
+        self._capacity_changed = asyncio.Event()
+        self._closed = False
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(
                 config.request_timeout + _RESPONSE_GRACE_SECONDS,
@@ -25,7 +31,6 @@ class ValueEvaluatorClient:
                 write=config.request_timeout,
             )
         )
-        self._semaphore = asyncio.Semaphore(config.max_concurrency)
         self._request_encoder = msgspec.msgpack.Encoder()
         self._evaluation_decoder = msgspec.msgpack.Decoder(type=ValueEvaluationResponse)
         self._version_decoder = msgspec.msgpack.Decoder(type=ValueVersionResponse)
@@ -54,6 +59,37 @@ class ValueEvaluatorClient:
 
         await asyncio.gather(*(wait(url.rstrip("/")) for url in self.config.base_url))
 
+    async def _reserve_endpoint(self, tokens: int) -> str:
+        while not self._closed:
+            if len(self._inflight) < self.config.max_concurrency:
+                for offset in range(len(self._urls)):
+                    index = (self._next_url + offset) % len(self._urls)
+                    url = self._urls[index]
+                    requests, pending_tokens = self._endpoint_usage[url]
+                    if (
+                        requests < self.config.max_pending_requests
+                        and pending_tokens + tokens <= self.config.max_pending_tokens
+                    ):
+                        self._endpoint_usage[url] = (requests + 1, pending_tokens + tokens)
+                        self._next_url = (index + 1) % len(self._urls)
+                        return url
+            # Reservations and completion callbacks run on this event loop. No
+            # release can interleave between the capacity check and clearing.
+            self._capacity_changed.clear()
+            await self._capacity_changed.wait()
+        raise RuntimeError("value evaluator client is closed")
+
+    def _release_endpoint(self, url: str, tokens: int) -> None:
+        requests, pending_tokens = self._endpoint_usage[url]
+        self._endpoint_usage[url] = (requests - 1, pending_tokens - tokens)
+        self._capacity_changed.set()
+
+    def _finish_request(self, request: asyncio.Task[httpx.Response]) -> None:
+        url, tokens = self._inflight.pop(request)
+        self._release_endpoint(url, tokens)
+        if not request.cancelled():
+            request.exception()  # A cancelled caller may no longer be awaiting the request.
+
     async def evaluate(self, token_ids: list[list[int]]) -> ValueEvaluationResponse:
         started_at = time.perf_counter()
         tokens = sum(map(len, token_ids))
@@ -66,16 +102,26 @@ class ValueEvaluatorClient:
                     f"value request has {tokens} tokens across {len(token_ids)} sequences; "
                     f"value_function.evaluator.max_pending_tokens is {self.config.max_pending_tokens}"
                 )
-            async with self._semaphore:
-                url = next(self._urls)
+            url = await self._reserve_endpoint(tokens)
+            try:
                 payload = self._request_encoder.encode(ValueEvaluationRequest(token_ids=token_ids))
-                response = await self._client.post(
-                    f"{url}/evaluate",
-                    content=payload,
-                    headers={"content-type": "application/msgpack"},
+                request = asyncio.create_task(
+                    self._client.post(
+                        f"{url}/evaluate",
+                        content=payload,
+                        headers={"content-type": "application/msgpack"},
+                    )
                 )
-                response.raise_for_status()
-                result = self._evaluation_decoder.decode(response.content)
+            except BaseException:
+                self._release_endpoint(url, tokens)
+                raise
+            self._inflight[request] = (url, tokens)
+            request.add_done_callback(self._finish_request)
+            # The evaluator still owns a ticket if the caller disconnects.
+            # Hold capacity until the HTTP operation itself has finished.
+            response = await asyncio.shield(request)
+            response.raise_for_status()
+            result = self._evaluation_decoder.decode(response.content)
             if len(result.values) != len(token_ids):
                 raise ValueError(f"value evaluator returned {len(result.values)} sequences for {len(token_ids)} inputs")
             for index, (values, tokens) in enumerate(zip(result.values, token_ids, strict=True)):
@@ -126,4 +172,12 @@ class ValueEvaluatorClient:
             await asyncio.sleep(0.5)
 
     async def close(self) -> None:
-        await self._client.aclose()
+        self._closed = True
+        self._capacity_changed.set()
+        requests = tuple(self._inflight)
+        for request in requests:
+            request.cancel()
+        try:
+            await asyncio.gather(*requests, return_exceptions=True)
+        finally:
+            await self._client.aclose()

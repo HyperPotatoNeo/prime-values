@@ -6,6 +6,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from prime_rl.trainer.packed_ulysses import PackedUlyssesAttention
+from prime_rl.utils.sequence import PackedContextParallel, _ModelBatchOffsets, validate_batched_offsets
+
+from .flash_attn_ops import flash_attn_2_varlen_op, flash_attn_3_varlen_op
 from .norms import RMSNorm, RMSNormConfig
 from .rotary_emb import apply_rotary_pos_emb
 
@@ -21,10 +25,23 @@ try:
 except ImportError:
     flash_attn_3_varlen_func = None  # type: ignore
 
-try:
-    from flash_attn.cute import flash_attn_varlen_func as flash_attn_4_varlen_func
-except ImportError:
-    flash_attn_4_varlen_func = None  # type: ignore
+
+def load_flash_attn_4_varlen_func():
+    """Import the legacy custom-model FA4 kernel (``attn='fa4'``) only when a layer uses it.
+
+    Importing ``flash_attn.cute`` loads CUDA libraries and can raise OSError or
+    RuntimeError on CPU or other hardware, so this module never imports it eagerly.
+    A missing package still yields None, as the former module-level import did.
+    """
+    try:
+        from flash_attn.cute import flash_attn_varlen_func
+    except ImportError:
+        return None
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(
+            f"Legacy custom-model FA4 (attn='fa4') could not load flash_attn.cute: {type(exc).__name__}: {exc}"
+        ) from exc
+    return flash_attn_varlen_func
 
 
 @dataclass
@@ -41,18 +58,35 @@ class AttentionConfig:
     output_bias: bool = False
 
 
-# TODO: Does torch compile support config._attn_implementation forking?
-# If so, we can combine FlashAttention and SDPAAttention into one class
-# Otherwise, do ABC or something to make the signatures match
+def run_batched_varlen_attention(compute_attention, q, k, v, cu_seqlens, max_seqlen):
+    """Flatten independent batch rows in the same order used by the cumulative offsets."""
+    batch_size, sequence_length = q.shape[:2]
+    if batch_size == 1:
+        return compute_attention(q[0], k[0], v[0], cu_seqlens, max_seqlen)
+    if getattr(compute_attention, "requires_single_row", False):
+        raise ValueError("Context-parallel varlen attention requires a single packed batch row")
+    if q.shape[:2] != k.shape[:2] or q.shape[:2] != v.shape[:2] or not batch_size or not sequence_length:
+        raise ValueError("Batched varlen attention requires matching nonempty query, key and value rows")
+    if isinstance(cu_seqlens, _ModelBatchOffsets):
+        if cu_seqlens.batch_size != batch_size or cu_seqlens.sequence_length != sequence_length:
+            raise ValueError("Prepared sequence offsets do not match the attention input shape")
+        max_seqlen = cu_seqlens.max_seqlen
+        cu_seqlens = cu_seqlens.tensor
+    else:
+        row_length, longest = validate_batched_offsets(cu_seqlens, batch_size)
+        if row_length != sequence_length or max_seqlen is None or max_seqlen < longest:
+            raise ValueError("Cumulative offsets or maximum length do not match the attention input shape")
+    if cu_seqlens.device != q.device:
+        raise ValueError("Cumulative offsets must be on the attention input device")
+    return compute_attention(q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1), cu_seqlens, max_seqlen)
 
 
 class FlashAttention(nn.Module):
     """Flash Attention"""
 
     _funcs = {
-        2: flash_attn_varlen_func,
-        3: flash_attn_3_varlen_func,
-        4: flash_attn_4_varlen_func,
+        2: flash_attn_2_varlen_op if flash_attn_varlen_func is not None else None,
+        3: flash_attn_3_varlen_op if flash_attn_3_varlen_func is not None else None,
     }
 
     def __init__(self, config: AttentionConfig, flash_attn_version: int = 2):
@@ -86,8 +120,9 @@ class FlashAttention(nn.Module):
                 self.q_norm = RMSNorm(RMSNormConfig(hidden_size=self.head_dim, eps=config.rms_norm_eps))
                 self.k_norm = RMSNorm(RMSNormConfig(hidden_size=self.head_dim, eps=config.rms_norm_eps))
 
+        self.packed_ulysses: PackedUlyssesAttention | None = None
         self._flash_attn_version = flash_attn_version
-        self.func = self._funcs[flash_attn_version]
+        self.func = load_flash_attn_4_varlen_func() if flash_attn_version == 4 else self._funcs[flash_attn_version]
         self._flash_attn_call = self.func
         if self._flash_attn_version == 4:
             self._flash_attn_call = torch._dynamo.disable(self.func)
@@ -118,8 +153,10 @@ class FlashAttention(nn.Module):
         cu_seqlens: torch.LongTensor | None = None,
         max_seqlen: int | None = None,
     ) -> torch.Tensor:
-        out = self._compute_attention(query_states[0], key_states[0], value_states[0], cu_seqlens, max_seqlen)
-        return out.contiguous().view(1, out.shape[0], -1)
+        out = run_batched_varlen_attention(
+            self._compute_attention, query_states, key_states, value_states, cu_seqlens, max_seqlen
+        )
+        return out.reshape(*query_states.shape[:2], -1)
 
     def attn_projections(
         self,
@@ -169,16 +206,32 @@ class FlashAttention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         cu_seqlens: torch.LongTensor | None = None,
         max_seqlen: int | None = None,
+        packed_cp: PackedContextParallel | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         query_states, key_states, value_states = self.attn_projections(hidden_states, position_embeddings)
 
-        attn_output = self._attention_core(
-            query_states,
-            key_states,
-            value_states,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-        )
+        if self.packed_ulysses is not None:
+            if hidden_states.shape[0] != 1:
+                raise ValueError("Packed Ulysses requires a single sequence row per CP group")
+            attn_output = self.packed_ulysses(
+                query_states[0],
+                key_states[0],
+                value_states[0],
+                packed_cp,
+                scaling=self.scaling,
+                sliding_window=getattr(self, "sliding_window", None),
+            )
+            attn_output = attn_output.reshape(1, attn_output.shape[0], -1)
+        else:
+            if packed_cp is not None:
+                raise ValueError("Configure packed Ulysses before passing a CP shard")
+            attn_output = self._attention_core(
+                query_states,
+                key_states,
+                value_states,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+            )
         attn_output = self.output_proj(attn_output)
         return attn_output, None
 
@@ -292,8 +345,8 @@ def substitute_ring_attn(
     process_group: torch.distributed.ProcessGroup,
     heads_k_stride: int,
     attn_impl: str = "flash_attention_2",
-) -> None:
-    """Patch _compute_attention on FlashAttention variants to use ring attention."""
+) -> tuple[type[nn.Module], ...]:
+    """Install native ring attention and identify its supported decoder attention classes."""
     from ring_flash_attn import llama3_flash_attn_varlen_func
 
     from .ring_attn import ring_fa3_varlen_func, ring_fa4_varlen_func
@@ -331,6 +384,7 @@ def substitute_ring_attn(
             out = out[0]
         return out
 
+    _ring_compute_attention.requires_single_row = True
     FlashAttention._compute_attention = _ring_compute_attention
 
     from prime_rl.trainer.models.afmoe.modeling_afmoe import AfmoeFlashAttention
@@ -340,3 +394,4 @@ def substitute_ring_attn(
     from prime_rl.trainer.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeGatedFlashAttention
 
     Qwen3_5MoeGatedFlashAttention._compute_attention = _ring_compute_attention
+    return FlashAttention, AfmoeFlashAttention, Qwen3_5MoeGatedFlashAttention

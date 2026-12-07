@@ -1,17 +1,12 @@
-# Testing Elastic Inference
+# DNS inference discovery
 
-To test the elastic inference pool without having the `rl` entrypoint start the inference server:
+For a native run with an existing policy-serving pool, omit the top-level inference table and configure the policy client to discover servers through DNS. Supply a hostname that resolves to the servers from the orchestrator.
 
-1. **Run RL with the elastic config** (orchestrator discovers servers via DNS; it will find `localhost:8000` once the server is started):
+```toml
+[orchestrator.model.client.elastic]
+hostname = "policy-servers"
+port = 8000
+sync_interval = 5.0
+```
 
-   ```bash
-   uv run rl @ examples/alphabet_sort/rl_elastic.toml
-   ```
-
-   The config uses `[orchestrator.model.client.elastic]` with `hostname = "localhost"` and `port = 8000`. The orchestrator will wait for at least one ready server before starting rollouts.
-
-2. **Start the inference server manually** (in a separate terminal or on another machine):
-
-   ```bash
-   uv run inference --model.name Qwen/Qwen3-4B-Instruct-2507 --enable-lora --max-lora-rank 32
-   ```
+The client polls at the configured interval and waits for a ready server before rollouts begin. The included alphabet-sort file illustrates the client table using an older environment configuration. For managed training and GPU layout planning, see the [elastic execution interface](../../internal/elastic_run/README.md).

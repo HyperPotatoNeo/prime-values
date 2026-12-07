@@ -1,157 +1,37 @@
 ---
 name: start-run
-description: How to launch prime-rl training runs — the `rl`, `sft`, and `inference` entrypoints, their config classes, and single-node/SLURM/dry-run modes. Use when starting a run or picking the right entrypoint.
+description: Resolve a Proximax training configuration, size its roles and launch in a fixed or elastic allocation.
 ---
 
 # Start a run
 
-All entrypoints run via `uv run <command>` and accept TOML configs via `@ path/to.toml` plus CLI overrides.
+Work in the component's own environment. Start from a [native profile](../../../configs/native/README.md) for ordinary RL, or the [shared proof task](../../../tasks/nemotron/) for standard, Oracle and Duel RL. Give the run a fresh output directory.
 
-## Config system at a glance
-
-[`pydantic-config`](https://github.com/PrimeIntellect-ai/pydantic-config) — Pydantic-based TOML + CLI loader. Highlights (see the `configs` skill for full mechanics):
-
-- Config files via `@ path` (TOML / YAML / JSON); CLI args layer on top, deep-merged with class defaults.
-- Nested groups via dotted CLI paths — kebab-case on the CLI, snake_case in TOML.
-- Bool toggles: bare `--flag` enables, `--no-flag` disables (nested too).
-- Lists: space-separated or JSON literal. Dicts: JSON literal, deep-merged with file values.
-- Optional sub-configs (`WandbConfig | None`): bare `--wandb` enables defaults; `--wandb @ wandb.toml` enables from a file; `--no-wandb` disables.
-- Discriminated unions are switched by the `type` tag (e.g. `--optimizer.type muon`).
-- Validation aliases let renamed fields keep working; legacy keys can be remapped in a `model_validator(mode="before")`.
-- Auto-generated `--help` panels from `Field(description=...)` or PEP 224 docstrings.
-- Friendly errors: required-field boxes, validator errors point at the offending flag, unknown flags get a "did you mean" hint.
-
-## `rl` — RL training
-
-Launches inference server, orchestrator, and trainer as subprocesses.
+## Resolve before allocating
 
 ```bash
-uv run rl @ examples/reverse_text/rl.toml
-uv run rl @ examples/reverse_text/rl.toml @ examples/reverse_text/slurm_rl.toml   # SLURM
-uv run rl @ examples/reverse_text/rl.toml --dry-run                                # write scripts, don't run
+uv run --locked proximax @ configs/native/reverse_text_policy.toml --dry-run --output-dir outputs/preview
 ```
 
-- Config: `RLConfig` (`packages/prime-rl-configs/src/prime_rl/configs/rl.py`)
-- Entrypoint: `src/prime_rl/entrypoints/rl.py`
-- SLURM: single- and multi-node
-- Environment packages: before launching a config with a non-core verifier env id,
-  verify the package imports under `uv run` (for example
-  `uv run python -c "import importlib.util; print(importlib.util.find_spec('r2e_gym_v1'))"`).
-  If a local env exists under `deps/research-environments/environments/` but does not
-  import, add it to the root `pyproject.toml` env extra, workspace members, and
-  `[tool.uv.sources]`, then run `uv sync --all-extras`.
+For a local run, open the directory named by **Wrote subconfigs to**. Local fixed and multi-node Slurm previews write role files for the trainer, orchestrator and enabled inference or value workers. Single-node Slurm writes the parent `configs/rl.json`. Both Slurm layouts also write `rl.sbatch`. The resolved JSON preserves explicit nulls that disable optional components. The Pydantic config classes live in `packages/proximax-configs/src/prime_rl/configs/`. [Config syntax](../../configs/SKILL.md)
 
-### Optional async value plane
+Check the requested dataset, policy and serving revisions, role settings, batch size, rollout group size, in-flight limit, sampling, token budget, precision, loss and learning rate. For a critic, also check targets and masks, placement, replay, adopted version and warmup. For a Duel, verify each role's prompt, allowed history, generated-token ownership, reward and judge. [Value functions](../../../docs/value-functions.md) · [Duel RL](../../../packages/duel_rl/)
 
-An RL config with `[value_function]` always adds a `value-trainer`, which pulls
-finalized rollouts from a bounded, nonblocking producer FIFO into a
-rollout-granular replay buffer. Dedicated evaluation is the default and adds a
-`value-evaluator` serving copy. Setting
-`value_function.evaluator.placement = "trainer"` instead queues evaluation on
-the live value trainer between updates. Do not add value loss or value-model
-state to the policy trainer.
+For EMA KL, keep `trainer.loss.type = "default"` for Duel MaxRL or `"reinforce"` for REINFORCE. Set `trainer.loss.ema_kl.coefficient` to a positive value. Colocated EMA needs one extra sharded policy copy and scoring forward on the trainer GPUs. For dedicated EMA, set `deployment.num_ema_gpus` or `deployment.num_ema_nodes` to match the policy trainer width. Use a compatible text model with full-parameter training, CP=1, EP=1 and unquantized serving weights. To resume, use a full trainer checkpoint with matching EMA state and decay. [EMA placement and configuration](../../../docs/ema-placement.md)
 
-- Task-context rollouts are evaluated on arrival through the dynamic batcher.
-  Sibling value versions may differ; group completion does not re-evaluate
-  them. Leave-one-out peer context waits for the group for its first evaluation.
-- Local runs reserve `deployment.num_value_train_gpus` after the policy GPUs.
-  Dedicated placement also reserves `num_value_eval_gpus`; trainer placement
-  requires it to resolve to zero.
-- Multi-node runs similarly reserve value-trainer nodes and reserve evaluator
-  nodes only in dedicated placement. Start from
-  `examples/value_function/rl.toml` and set the multi-node deployment and
-  scheduler fields for the target environment.
-- Privileged value context defaults to an optional static native-v1 task
-  `value_function_prompt`. Set `value_function.privileged_context =
-  "group_leave_one_out"` to use each complete GRPO group member's K-1 peer
-  trajectories and rewards instead. Conditioned branches are never truncated
-  and must fit `value_function.model.seq_len`.
-- GRPO value-backed baseline choices are `value` and `tether`. TETHER is
-  adaptive by default, uses a leave-one-out anchor, inherits its regression
-  window from `value_function.batch_size`, initializes `rho` at zero, and uses
-  EMA decay `0.95`. It subtracts `B + rho * (V-B)` from the fixed critic policy
-  lambda-return, starting at `Q_lambda - B_LOO` (also exact LOO when policy
-  lambda is one). Set `baseline.adaptive = "None"` to use the static `rho = 0.5`
-  coefficient. To opt into branch-local fixed action buckets, configure
-  `baseline.adaptive.position.bin_size`; sparse buckets hold their previous
-  coefficient, and the global one-coefficient mode remains the default.
-- Compare `algorithm/<env>/tether/mse_applied` with `mse_group_applied` for
-  the latest scored group's applied coefficients versus the group anchor.
-  `mse_batch_fit` and `mse_post_fit_ema` are same-window fitting diagnostics.
-- Branched envs need no declaration at the all-ones return defaults. If their
-  branches are sequential episode segments and discounted or lambda-based
-  credit must cross them, set the per-env algorithm's
-  `branch_semantics = "sequential"`; do not use it for parallel forks.
-- Launch trainer placement through `rl`, not the standalone `value-trainer`
-  command; the managed run-done file owns serve-only shutdown.
-- Check `logs/value_trainer.log`, evaluator `/health` and `/version`, plus
-  `logs/value_evaluator.log` in dedicated placement and
-  producer-queue and `value/replay_*` metrics. `value_function.batch_size`
-  inherits the policy rollout batch size unless set explicitly; token-batched
-  policy runs must set it explicitly. The producer retains 2048 pending
-  rollouts by default and drops the oldest on overload; value work must not
-  backpressure policy rollout generation.
-- Value checkpoints live under `<output_dir>/value` and have an independent
-  version. `warmup_updates` gates only policy-batch shipping while generation
-  and value training continue. The gate uses the minimum evaluator version in
-  the exact post-filter cohort, so stale cohorts remain blocked after the live
-  evaluator advances. Batches with no value-scored samples use the live
-  evaluator version, preserving an explicitly configured global barrier.
-  Replay uses the same rules during and after warmup.
-  `replay.max_updates_per_rollout` is a hard per-rollout selection cap;
-  its default capacity and refill threshold are both
-  `max_updates_per_rollout * value_function.batch_size`. Replay state is not
-  checkpointed and refills from fresh rollouts after resume.
-## `sft` — SFT training
+## Choose the execution path
 
-Launches torchrun internally — never call torchrun directly.
+| Deployment | Entry point |
+| --- | --- |
+| Fixed ordinary RL | For the bundled native NullHarness configs, follow the [fixed local launch instructions](../../../configs/native/README.md#fixed-local-launch). Other harnesses use their configured runtime and `uv run --locked proximax @ CONFIG`. |
+| Fixed Slurm allocation | `uv run --locked proximax @ CONFIG` with a Slurm configuration. Inspect the generated submission script from `--dry-run`. |
+| Elastic provider | Install the deployment’s adapter and set `PRIME_RL_ELASTIC_PROVIDER`. Preview with `uv run --locked proximax @ CONFIG --elastic-execution --dry-run`, then submit without `--dry-run`. |
+| Standalone SFT or inference | `uv run --locked sft @ CONFIG` or `uv run --locked inference @ CONFIG`. |
 
-```bash
-uv run sft @ examples/reverse_text/sft.toml
-uv run sft @ examples/reverse_text/sft.toml --slurm
-uv run sft @ examples/reverse_text/sft.toml --dry-run
-```
+For a first elastic request, use [provider setup and launch](../../../internal/elastic_run/README.md). To size a run, measure the stage limiting the current workload and compare candidate layouts over matched warm steps. Include actual rollout arrivals, trainer wait and compute time, checkpoint cost and judge capacity. [Throughput](../../../internal/THROUGHPUT.md) · [Sizing](../../../internal/pipeline_sizing/README.md)
 
-- Config: `SFTConfig` (`packages/prime-rl-configs/src/prime_rl/configs/sft.py`)
-- Entrypoint: `src/prime_rl/entrypoints/sft.py`
-- SLURM: single- and multi-node
+## Verify startup and resume
 
-## `inference` — vLLM server
+Watch inference readiness, rollout arrivals, the first finite policy update and publication of its weights. For a learned value function, verify the first critic update and the adopted evaluator version. On resume, check the restored step, consumed samples and tokens, checkpointed optimizer state, and the next real update. Keep runtime state, checkpoint directories and resource ownership separate for each run. [Monitoring](../monitor-run/SKILL.md)
 
-OpenAI-compatible API plus prime-rl custom endpoints (`/update_weights`, `/load_lora_adapter`, `/init_broadcaster`). Always use this entrypoint — never `vllm serve` directly.
-
-```bash
-uv run inference @ configs/debug/infer.toml
-uv run inference --model.name Qwen/Qwen3-0.6B --model.enforce-eager
-```
-
-Smoke checks:
-
-```bash
-curl http://<host>:<port>/health
-curl http://<host>:<port>/v1/models
-curl http://localhost:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 50}'
-```
-
-- Config: `InferenceConfig` (`packages/prime-rl-configs/src/prime_rl/configs/inference.py`)
-- Entrypoint: `src/prime_rl/entrypoints/inference.py`
-- SLURM: single-node, multi-node, and disaggregated deployments
-
-## Summary
-
-| Command | Purpose | Typical use |
-|---------|---------|-------------|
-| `rl` | Full RL pipeline, optionally including the value plane | Production RL training |
-| `sft` | Supervised fine-tuning | SFT and hard-distill |
-| `inference` | vLLM server | Standalone serving / debugging |
-| `value-trainer` | Standalone FSDP critic trainer | Debugging a resolved `value.toml` |
-| `value-evaluator` | Standalone dedicated critic serving replica | Debugging a resolved `value.toml` |
-
-## Key paths
-
-- `src/prime_rl/entrypoints/` — `rl`, `sft`, `inference` (+ `trainer`, `orchestrator`, `value-trainer`, and `value-evaluator` for direct launches)
-- `packages/prime-rl-configs/src/prime_rl/configs/` — all config classes
-- `configs/debug/` — minimal debug configs
-- `examples/` — full example configs (e.g. `reverse_text/`)
+For a proof task with a separately batched observer, follow the observer guide to prepare its journal and worker, then reconcile the final usable and unusable verdicts. [Observer and judge configuration](../../../docs/nemotron-proof-task.md)

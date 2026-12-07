@@ -28,6 +28,7 @@ def _broadcast_batch(
     receiver: ValueRolloutReceiver | None,
     replay: ValueReplayBuffer | None,
     decoder: msgspec.msgpack.Decoder,
+    stop_requested=None,
 ) -> tuple[ValueTrainingBatch | None, ValueReplaySnapshot | None, bool]:
     world = get_world()
     control: list[tuple[bool, bytes | None] | None] = [None]
@@ -39,10 +40,14 @@ def _broadcast_batch(
         if not stop:
             filling = not replay.can_sample
             admit_available_rollouts(receiver, replay, wait_for_first=filling)
-            if replay.can_sample:
+            if stop_requested is not None and stop_requested():
+                stop = True
+            elif replay.can_sample:
                 batch = replay.sample()
                 snapshot = replay.snapshot()
                 encoded_batch = msgspec.msgpack.encode(batch)
+        if stop_requested is not None and stop_requested():
+            stop, encoded_batch, snapshot = True, None, None
         control[0] = (stop, encoded_batch)
     dist.broadcast_object_list(control, src=0, device=torch.device("cuda", world.local_rank))
     if control[0] is None:
@@ -94,6 +99,8 @@ def train_value(config: ValueFunctionConfig) -> None:
 
         assert run_done_file is not None
         run_colocated(config, runtime, run_done_file)
+        if runtime.execution is not None:
+            runtime.execution.finalized(runtime.version, stage="CLOSED")
         return
 
     receiver = ValueRolloutReceiver(config.transport) if world.is_master else None
@@ -118,7 +125,12 @@ def train_value(config: ValueFunctionConfig) -> None:
     logger.info(f"Published initial value model version {runtime.version}")
 
     while not runtime.max_steps_reached:
-        batch, replay_snapshot, stop = _broadcast_batch(receiver, replay, decoder)
+        if runtime.execution is None:
+            batch, replay_snapshot, stop = _broadcast_batch(receiver, replay, decoder)
+        else:
+            batch, replay_snapshot, stop = _broadcast_batch(
+                receiver, replay, decoder, stop_requested=_policy_run_finished
+            )
         if stop:
             if world.is_master:
                 logger.info("Policy run completed; stopping value updates")
@@ -132,6 +144,8 @@ def train_value(config: ValueFunctionConfig) -> None:
     runtime.finish()
     if receiver is not None:
         receiver.close()
+    if runtime.execution is not None:
+        runtime.execution.finalized(runtime.version, stage="CLOSED")
 
 
 def main() -> None:

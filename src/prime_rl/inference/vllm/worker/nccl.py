@@ -1,10 +1,8 @@
-import pickle
 from typing import TYPE_CHECKING, Generator, cast
 
 import torch
 from torch.nn import Module
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
-from vllm.distributed.utils import StatelessProcessGroup
 from vllm.logger import init_logger
 
 from prime_rl.inference.vllm.worker.weight_transfer import (
@@ -12,7 +10,12 @@ from prime_rl.inference.vllm.worker.weight_transfer import (
     load_weights_kernel,
     update_mla_absorbed_weights,
 )
-from prime_rl.utils.nccl import disable_nccl_p2p_if_unavailable
+from prime_rl.utils.nccl import (
+    create_nccl_communicator,
+    decode_tensor_metadata,
+    disable_nccl_p2p_if_unavailable,
+    iter_tensor_buckets,
+)
 
 # This is to get type hints for the Worker class but not actually extend it at runtime as this is required by vLLM worker extension
 if TYPE_CHECKING:
@@ -39,26 +42,28 @@ def receive_state_dict(communicator: PyNcclCommunicator) -> Generator[tuple[str,
     state_tensor = torch.empty(cast(int, size_tensor.item()), dtype=torch.uint8).to(communicator.device)
     communicator.broadcast(state_tensor, src=0)
 
-    metadata = pickle.loads(bytes(state_tensor.cpu().numpy()))
+    metadata = decode_tensor_metadata(bytes(state_tensor.cpu().numpy()))
 
     # Receive concatenated tensors per dtype and split them back
     for dtype, tensor_info_list in metadata.items():
-        # Receive concatenated tensor for this dtype
-        total_elements = sum(numel for _, _, numel in tensor_info_list)
-        concatenated = torch.empty(total_elements, dtype=dtype, device=communicator.device)
-        communicator.broadcast(concatenated, src=0)
+        for bucket in iter_tensor_buckets(tensor_info_list, dtype):
+            # Receive concatenated tensor for this dtype
+            total_elements = sum(numel for _, _, numel in bucket)
+            concatenated = torch.empty(total_elements, dtype=dtype, device=communicator.device)
+            if total_elements:
+                communicator.broadcast(concatenated, src=0)
 
-        # Split concatenated tensor back into individual tensors
-        offset = 0
-        for key, shape, numel in tensor_info_list:
-            tensor = concatenated[offset : offset + numel].view(shape).clone()
-            offset += numel
-            try:
-                yield key, tensor
-            finally:
-                del tensor
+            # Split concatenated tensor back into individual tensors
+            offset = 0
+            for key, shape, numel in bucket:
+                tensor = concatenated[offset : offset + numel].view(shape)
+                offset += numel
+                try:
+                    yield key, tensor
+                finally:
+                    del tensor
 
-        del concatenated
+            del concatenated
 
 
 class NCCLWeightBroadcastReceiver:
@@ -74,8 +79,7 @@ class NCCLWeightBroadcastReceiver:
         logger.info(f"Initializing NCCL broadcast receiver ({host}:{port}, rank={rank}, world_size={world_size})")
         disable_nccl_p2p_if_unavailable()
 
-        pg = StatelessProcessGroup.create(host=host, port=port, rank=rank, world_size=world_size, store_timeout=timeout)
-        self.communicator = PyNcclCommunicator(pg, device=device)
+        self.communicator = create_nccl_communicator(host, port, rank, world_size, device, timeout)
 
     @torch.no_grad()
     def receive_state_dict(self):
@@ -133,7 +137,7 @@ class NCCLWeightUpdateWorker(Worker):
         """No-op RPC used by the API server liveness endpoint."""
         return None
 
-    def update_weights_from_path(self, weight_dir: str) -> None:
+    def update_weights_from_path(self, weight_dir: str | None) -> None:
         """Update weights with the nccl communicator."""
         model_runner = self.model_runner
         if hasattr(model_runner.model, "runnable"):

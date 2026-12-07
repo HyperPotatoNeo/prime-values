@@ -41,7 +41,7 @@ Namespaces are one honking great idea -- let's do more of those!
 
 ## Skills
 
-Skills live in `skills/` and are symlinked to `.claude/skills/`. They teach agents how to handle specific workflows (e.g. starting the inference server, writing configs). When you make changes to the codebase, check if any skills need to be updated to stay accurate.
+Skills live in `skills/` and document the supported local workflows. They teach agents how to handle specific workflows (e.g. starting the inference server, writing configs). When you make changes to the codebase, check if any skills need to be updated to stay accurate.
 
 You are responsible for maintaining the skills folder. When a workflow fails and you fix it – whether with help from the user or through trial and error – you must update the skills to make implicit knowledge explicit. You are also responsible for keeping the skills up to date whenever you or anyone else modifies the code.
 
@@ -52,6 +52,13 @@ Write tests as plain functions with pytest fixtures. Don't use class-based tests
 - **Conservative test additions**: don't add new tests unless the user explicitly asks for them or it's clearly necessary. Editing existing tests is fine, but adding new test files or test functions should be the exception, not the default.
 - **Test what matters**: only test code with clear, isolated logic — pure functions, abstract base classes, data transformations, well-defined algorithms. Don't test runtime-level code, framework glue, or anything that requires extensive mocking/patching just to get a test to pass. If you need to patch everything out to make it testable, it's probably not worth testing.
 
+## GPU accounting
+
+- Record each cluster launch and end in the project's chosen experiment records, with job/pod IDs, GPU model/count, source/config references and observed timestamps. Use organization-specific accounting tools only when configured by that project; public workflows require no private service.
+- Separate requested/reserved GPU-hours from measured compute utilization. Mark admission, start, end or utilization gaps as unknown; do not infer them from file modification times.
+- Include failed attempts and intervals when a node is retained idle. Reusing one job for several validation phases is one allocation, with separate phase records.
+- Preserve ongoing runs while collecting accounting evidence. Never store credentials in reports, logs or Git.
+
 ## Git
 
 - **Branch prefixes**: use `feat/`, `fix/`, `chore/`; use `exp/` for experiment branches (configs, run summaries, pins, notes).
@@ -61,3 +68,7 @@ Write tests as plain functions with pytest fixtures. Don't use class-based tests
 - **Draft PRs**: always create PRs as drafts (`gh pr create --draft`) to avoid triggering CI unnecessarily.
 - **Pull requests**: do not include a "test plan" section in PR descriptions unless you actually ran tests to verify the changes or the user explicitly asked for one.
 - **Keep PR descriptions in sync**: every time you push commits to a PR, also update the PR description (`gh pr edit <num> --body-file ...`) so it reflects the current state of the branch — not just what was true when the PR was opened. Preserve any auto-generated blocks (e.g. `<!-- CURSOR_SUMMARY -->`).
+
+## Proximax components
+
+Use the [architecture guide](docs/package-guide.md) to locate training, rollout, task and config code. The [installation guide](skills/install/SKILL.md) describes the locked Linux environment. Check actual token masks, behavior log probabilities, versions and role ownership when changing a rollout or training contract. [Elastic provider interface](internal/elastic_run/README.md)

@@ -41,6 +41,13 @@ class Monitor(ABC):
     def log(self, metrics: dict[str, Any], step: int) -> None:
         pass
 
+    def log_filtered(self, metrics: dict[str, Any], step: int, provider_filter) -> None:
+        """Log the producer's provider view, `provider_filter(metrics)`, exactly as `log` would.
+
+        A canonical metric stream, when one wraps the monitor, records `metrics` unfiltered instead.
+        """
+        self.log(provider_filter(metrics), step=step)
+
     @abstractmethod
     def log_samples(self, rollouts: list[Rollout], step: int) -> None:
         pass

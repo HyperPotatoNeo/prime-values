@@ -1,0 +1,4 @@
+# Preserve exact upstream bytes and valid unified-diff context markers.
+openai-harmony/run_checks.sh whitespace=-blank-at-eof
+openai-harmony/test-data/test_tool_response_parsing.txt whitespace=-blank-at-eol
+source.patch whitespace=-blank-at-eol

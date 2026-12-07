@@ -45,12 +45,21 @@ def _should_checkpoint(module: nn.Module) -> bool:
     return torch.is_grad_enabled() and module.training
 
 
+def uses_dropout(module: nn.Module) -> bool:
+    """First-party projections and experts can gain dropout when LoRA is installed."""
+    return any(
+        (isinstance(child, nn.Dropout) and child.p > 0) or bool(getattr(child, "attention_dropout", 0))
+        for child in module.modules()
+    )
+
+
 def checkpoint_method(module: nn.Module, method_name: str) -> None:
     patched_methods = frozenset(getattr(module, _PATCHED_METHODS_ATTR, ()))
     if method_name in patched_methods:
         return
 
     original = getattr(module, method_name)
+    preserve_rng = uses_dropout(module)
 
     @wraps(original)
     def checkpointed(*args, **kwargs):
@@ -60,7 +69,7 @@ def checkpoint_method(module: nn.Module, method_name: str) -> None:
         def fn(*checkpoint_args):
             return original(*checkpoint_args, **kwargs)
 
-        return checkpoint(fn, *args, use_reentrant=False, preserve_rng_state=False)
+        return checkpoint(fn, *args, use_reentrant=False, preserve_rng_state=preserve_rng)
 
     setattr(module, method_name, checkpointed)
     setattr(module, _PATCHED_METHODS_ATTR, patched_methods.union({method_name}))

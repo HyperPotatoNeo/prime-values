@@ -13,13 +13,6 @@ def build_dummy_dataset():
     return lambda letter, num_examples: Dataset.from_list([{"text": f"{letter}{i}"} for i in range(num_examples)])
 
 
-def test_init_sft_dataset(build_dummy_dataset):
-    """Tests basic initialization."""
-    dataset = build_dummy_dataset("a", 1)
-    sft_dataset = SFTDataset(dataset, tokenizer=None)
-    assert sft_dataset is not None
-
-
 def test_raise_error_if_no_prompt_and_completion(build_dummy_dataset):
     """Tests that an error is raised if no supported SFT message fields are provided."""
     dataset = build_dummy_dataset("a", 1)

@@ -19,7 +19,7 @@ from tests.conftest import ProcessResult
 pytestmark = [pytest.mark.gpu, pytest.mark.slow]
 
 TIMEOUT = 15 * 60  # 15 minutes
-# Note: I would prefer 5% but massed compute A600s seem to be slower than hyperstack A600s (which is the baseline)
+# A6000 host configurations can differ in timing at the same GPU count.
 METRIC_TOLERANCE = 0.15  # 15% tolerance for mfu, throughput, step_time
 MEMORY_TOLERANCE = 0.01  # 1% tolerance for peak memory
 TOKEN_CHUNK_SIZE = "1024"

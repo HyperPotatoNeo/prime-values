@@ -1,0 +1,28 @@
+{%- if tools -%}
+    {{- raise_exception('Olmicro chat supports text messages without tools') -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if message.role not in ['system', 'user', 'assistant'] or message.tool_calls or message.reasoning or message.reasoning_content -%}
+        {{- raise_exception('Olmicro chat accepts plain system, user and assistant turns') -}}
+    {%- endif -%}
+    {%- set body = namespace(text='') -%}
+    {%- if message.content is string -%}
+        {%- set body.text = message.content -%}
+    {%- elif message.content is sequence -%}
+        {%- for part in message.content -%}
+            {%- if part.type != 'text' or part.text is not string -%}
+                {{- raise_exception('Olmicro chat accepts only text content') -}}
+            {%- endif -%}
+            {%- set body.text = body.text + part.text -%}
+        {%- endfor -%}
+    {%- else -%}
+        {{- raise_exception('Olmicro chat requires text content in each turn') -}}
+    {%- endif -%}
+    {%- if '<|im_start|>' in body.text or '<|im_end|>' in body.text or (eos_token and eos_token in body.text) -%}
+        {{- raise_exception('Olmicro chat messages cannot contain literal turn delimiters or EOS') -}}
+    {%- endif -%}
+    {{- '<|im_start|>' + message.role + '\n' + body.text + '<|im_end|>' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+{%- endif -%}

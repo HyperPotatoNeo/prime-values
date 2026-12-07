@@ -1,25 +1,29 @@
 import prime_rl._compat  # noqa: F401 — patch ring_flash_attn compat before import
 
+import math
 import time
 from contextlib import nullcontext
 from datetime import timedelta
 
 from renderers.base import create_renderer
 from renderers.default import DefaultRenderer
-from ring_flash_attn import substitute_hf_flash_attn
 from torch.nn import CrossEntropyLoss
 
 # Import environment before any other imports
 # ruff: noqa: I001
 
-from prime_rl.trainer.models.layers.attn import substitute_ring_attn
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import torch
 from torch.profiler import profile, ProfilerActivity, record_function
 from prime_rl.trainer.ckpt import setup_ckpt_managers
-from prime_rl.utils.pathing import resolve_latest_ckpt_step
+from prime_rl.trainer.distributed.grad_norm import clip_grad_norm_
+from prime_rl.trainer.sft.checkpoint import (
+    distributed_sft_checkpoint,
+    restart_sft_scheduler,
+    validate_retained_sft_scheduler,
+)
 from prime_rl.configs.sft import SFTConfig
-from prime_rl.utils.cp import setup_cp_params, shard_for_cp
+from prime_rl.utils.cp import configure_context_parallel, prepare_packed_cp, setup_cp_params, shard_for_cp
 from prime_rl.trainer.runs import Progress, get_multi_run_manager, setup_multi_run_manager
 from prime_rl.trainer.models.layers.lora import set_lora_num_tokens
 from prime_rl.utils.logger import format_time, setup_logger
@@ -34,7 +38,8 @@ from prime_rl.trainer.model import (
 )
 from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
 from prime_rl.trainer.perf import get_perf_counter
-from prime_rl.trainer.sft.data import load_sft_dataset, setup_dataloader, setup_dataset
+from prime_rl.trainer.sft.data import Sample, cat_collate, load_sft_dataset, pad_sample, setup_dataloader, setup_dataset
+from prime_rl.utils.sequence import model_supports_sequence_packing
 from prime_rl.trainer.utils import (
     GarbageCollection,
     MemoryProfiler,
@@ -55,7 +60,47 @@ import torch.distributed as dist
 from liger_kernel.transformers.cross_entropy import LigerCrossEntropyLoss
 from prime_rl.trainer.models.layers.lm_head import FUSED_CE_IGNORE_INDEX
 
-from torchtitan.distributed.utils import clip_grad_norm_
+
+def masked_fused_targets(target_ids: torch.Tensor, loss_mask: torch.Tensor, token_count: torch.Tensor) -> torch.Tensor:
+    """Keep the fused mean finite on a shard with zero weight in the global token sum."""
+    labels = target_ids.masked_fill(~loss_mask, FUSED_CE_IGNORE_INDEX)
+    labels[0, 0] = torch.where(token_count == 0, 0, labels[0, 0])
+    return labels
+
+
+@torch.no_grad()
+def evaluate_sft(model, dataloader, compute_loss, *, seq_len, with_packing_metadata, group, device):
+    """Count every validation target while keeping collective forwards aligned across ranks."""
+    iterator = iter(dataloader)
+    totals = torch.zeros(3, dtype=torch.float64, device=device)
+    padding = None
+    training = model.training
+    model.eval()
+    try:
+        while True:
+            batch = next(iterator, None)
+            has_data = torch.tensor(batch is not None, dtype=torch.int32, device=device)
+            dist.all_reduce(has_data, op=dist.ReduceOp.MAX, group=group)
+            if not has_data.item():
+                break
+            if batch is None:
+                if padding is None:
+                    empty = Sample(input_ids=[], position_ids=[], target_ids=[], loss_mask=[])
+                    padding = cat_collate(
+                        [pad_sample(empty, seq_len)], with_packing_metadata=with_packing_metadata, device=device
+                    )
+                compute_loss(padding)
+                continue
+            loss_sum, count = compute_loss(batch)
+            finite = torch.isfinite(loss_sum)
+            totals[0] += torch.where(finite, loss_sum, 0.0)
+            totals[1] += count
+            totals[2] += ~finite
+    finally:
+        model.train(training)
+    dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=group)
+    loss, count, invalid = totals.tolist()
+    return loss / count if count and not invalid else float("nan"), int(count), int(invalid)
 
 
 @clean_exit
@@ -110,31 +155,13 @@ def train(config: SFTConfig):
 
     if parallel_dims.cp_enabled:
         assert config.data.seq_len % parallel_dims.cp == 0, "Sequence length must be divisible by CP degree"
-        cp_group = parallel_dims.world_mesh["cp"].get_group()
-        cp_rank = parallel_dims.world_mesh["cp"].get_local_rank()
-        if config.model.cp_style == "ring":
-            substitute_hf_flash_attn(cp_group, heads_k_stride=1)
-            substitute_ring_attn(cp_group, heads_k_stride=1, attn_impl=config.model.attn)
-        else:
-            from prime_rl.trainer.models.layers.ulysses_attn import (
-                substitute_hf_ulysses_attn,
-                substitute_ulysses_attn,
-            )
 
-            substitute_hf_ulysses_attn(cp_group)
-            substitute_ulysses_attn(cp_group, attn_impl=config.model.attn)
-        from prime_rl.utils.cp import setup_hybrid_cp, setup_nemotron_h_cp, setup_sparse_mla_cp
-
-    # Set up checkpoint manager
+    # Select and archive once before any rank caches the destination's checkpoint steps.
+    checkpoint_step, checkpoint_path = distributed_sft_checkpoint(config)
     logger.info(f"Initializing checkpoint managers ({config.ckpt})")
     ckpt_manager, weight_ckpt_manager = setup_ckpt_managers(config.output_dir, config.ckpt, config.model.lora)
-
-    checkpoint_step = None
-    if config.ckpt and config.ckpt.resume_step is not None and ckpt_manager is not None:
-        if config.ckpt.resume_step == -1:
-            checkpoint_step = resolve_latest_ckpt_step(ckpt_manager.ckpt_dir)
-        else:
-            checkpoint_step = config.ckpt.resume_step
+    if ckpt_manager is not None:
+        ckpt_manager.gradient_clipping = (config.model.ep_comm_backend, config.optim.max_norm)
 
     # Initialize the model and tokenizer
     logger.info(f"Initializing model ({config.model})")
@@ -142,17 +169,8 @@ def train(config: SFTConfig):
     fused_cross_entropy: bool | str = {"liger_fused": "liger", "quack_fused": "quack"}.get(config.loss_impl, False)
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later, fused_cross_entropy=fused_cross_entropy)
 
-    if parallel_dims.cp_enabled:
-        from prime_rl.utils.cp import assert_cp_style_supports_model
-
-        assert_cp_style_supports_model(config.model.cp_style, model)
-        # sparse MLA is softmax (works with both ring and ulysses).
-        setup_sparse_mla_cp(model, cp_group, cp_rank, parallel_dims.cp)
-        # Linear-attn / Mamba layers are only configured under ulysses; with ring
-        # we'd have already raised above.
-        if config.model.cp_style == "ulysses":
-            setup_hybrid_cp(model, cp_group, cp_rank, parallel_dims.cp)
-            setup_nemotron_h_cp(model, cp_group, cp_rank, parallel_dims.cp)
+    model.train()
+    uses_packed_cp = configure_context_parallel(model, config.model, parallel_dims)
 
     if config.model.lora is not None:
         multi_run_manager = get_multi_run_manager()
@@ -182,20 +200,19 @@ def train(config: SFTConfig):
     )
 
     # Set up the learning rate scheduler
-    scheduler_steps = (
-        config.max_steps - config.ckpt.resume_step
-        if config.max_steps is not None
-        and (config.ckpt and config.ckpt.skip_scheduler and config.ckpt.resume_step is not None)
-        else config.max_steps
+    restart_scheduler = checkpoint_step is not None and config.ckpt.skip_scheduler
+    logger.info(f"Setting up {config.scheduler.type} scheduler ({config.scheduler})")
+    scheduler = (
+        None if restart_scheduler else setup_scheduler(optimizer, config.scheduler, config.max_steps, config.optim.lr)
     )
-    logger.info(f"Setting up {config.scheduler.type} scheduler with {scheduler_steps} steps ({config.scheduler})")
-    scheduler = setup_scheduler(optimizer, config.scheduler, scheduler_steps, config.optim.lr)
 
     # Set up the dataset and dataloader
     logger.info(f"Initializing data ({config.data})")
     dataset = setup_dataset(tokenizer, config.data, config.model.cp, renderer=renderer)
-    dataloader = setup_dataloader(dataset, config.data)
-    dataiter = iter(dataloader)
+    pack_sequences = model_supports_sequence_packing(model)
+    dataloader = setup_dataloader(
+        dataset, config.data, with_packing_metadata=uses_packed_cp, pack_sequences=pack_sequences
+    )
 
     val_raw_dataset = None
     if config.val is not None:
@@ -206,11 +223,11 @@ def train(config: SFTConfig):
     progress = Progress()
 
     if checkpoint_step is not None:
-        ckpt_manager.load(
-            checkpoint_step,
+        ckpt_manager.load_from_path(
+            checkpoint_path,
             model,
             [optimizer],
-            scheduler if not config.ckpt.skip_scheduler else None,
+            scheduler,
             progress if not config.ckpt.skip_progress else None,
             dataloader=dataloader if not config.ckpt.skip_dataloader else None,
         )
@@ -218,9 +235,11 @@ def train(config: SFTConfig):
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         if not config.ckpt.skip_progress:
             progress.step += 1
-        # This redundant setup is necessary because loading the optimizer's state has side effects on the scheduler state dict
-        if config.ckpt.skip_scheduler:
-            scheduler = setup_scheduler(optimizer, config.scheduler, scheduler_steps, config.optim.lr)
+        if restart_scheduler:
+            scheduler = restart_sft_scheduler(optimizer, config, checkpoint_step)
+        elif config.ckpt.skip_progress:
+            validate_retained_sft_scheduler(scheduler, config.max_steps)
+    dataiter = iter(dataloader)
     logger.info(
         f"Starting from step {progress.step} (total_tokens={progress.total_tokens}, total_samples={progress.total_samples}, dataset_state={dataloader.state_dict()['dataset_state']})"
     )
@@ -249,9 +268,18 @@ def train(config: SFTConfig):
         target_ids = micro_batch["target_ids"].to("cuda")
         loss_mask = micro_batch["loss_mask"].to("cuda")
 
+        packed_cp = None
         if cp_enabled:
+            if uses_packed_cp:
+                packed_cp = prepare_packed_cp(model, micro_batch["packing_metadata"], cp_group)
             input_ids, position_ids = setup_cp_params(
-                input_ids, position_ids, cp_rank, cp_size, cp_group, cp_style=config.model.cp_style
+                input_ids,
+                position_ids,
+                cp_rank,
+                cp_size,
+                cp_group,
+                cp_style=config.model.cp_style,
+                packing_metadata=packed_cp,
             )
             target_ids = shard_for_cp(target_ids, cp_rank=cp_rank, cp_world_size=cp_size)
             loss_mask = shard_for_cp(loss_mask, cp_rank=cp_rank, cp_world_size=cp_size)
@@ -261,14 +289,13 @@ def train(config: SFTConfig):
 
         token_count = loss_mask.sum(dtype=torch.int64)
 
-        with maybe_activation_offloading(config.model.ac_offloading):
+        with maybe_activation_offloading(config.model.ac_offloading, model):
             if config.loss_impl in ("liger_fused", "quack_fused"):
-                masked_target_ids = target_ids.clone()
-                masked_target_ids[~loss_mask] = FUSED_CE_IGNORE_INDEX
-                out = forward(model, input_ids, position_ids, labels=masked_target_ids)
+                masked_target_ids = masked_fused_targets(target_ids, loss_mask, token_count)
+                out = forward(model, input_ids, position_ids, labels=masked_target_ids, packed_cp=packed_cp)
                 loss_sum = out["loss"] * token_count
             else:
-                out = forward(model, input_ids, position_ids)
+                out = forward(model, input_ids, position_ids, packed_cp=packed_cp)
                 logits = out["logits"]
                 B, L, V = logits.shape
                 token_loss = ce_loss(logits.view(-1, V), target_ids.view(-1)).view(B, L)
@@ -280,39 +307,6 @@ def train(config: SFTConfig):
 
     maybe_record_function = nullcontext
 
-    def run_eval_loop(data_iter):
-        """Validation forward loop. Returns token-weighted global mean loss."""
-        total_loss_sum = torch.tensor(0.0, device="cuda")
-        total_token_count = torch.tensor(0, dtype=torch.int64, device="cuda")
-        nan_count = torch.tensor(0, device="cuda")
-
-        # Variable-length packing yields different per-rank batch counts. Under FSDP
-        # every forward is a collective, so all ranks must agree on when to stop —
-        # otherwise the first rank to exit deadlocks the rest in the next all-gather.
-        # Sync per batch and exit together as soon as any rank exhausts its iterator.
-        data_iter = iter(data_iter)
-
-        with torch.no_grad():
-            while True:
-                micro_batch = next(data_iter, None)
-                has_data = torch.tensor(micro_batch is not None, dtype=torch.int32, device="cuda")
-                dist.all_reduce(has_data, op=dist.ReduceOp.MIN)
-                if has_data.item() == 0:
-                    break
-                loss_sum, token_count = compute_loss(micro_batch)
-                if not torch.isnan(loss_sum.detach()):
-                    total_loss_sum += loss_sum.detach()
-                    total_token_count += token_count
-                else:
-                    nan_count += 1
-
-        dist.all_reduce(total_loss_sum, op=dist.ReduceOp.SUM, group=dp_cp_group)
-        dist.all_reduce(total_token_count, op=dist.ReduceOp.SUM, group=dp_cp_group)
-        dist.all_reduce(nan_count, op=dist.ReduceOp.SUM)
-
-        mean_loss = (total_loss_sum / total_token_count).item() if total_token_count.item() > 0 else float("nan")
-        return mean_loss, nan_count.item()
-
     def run_validation(step: int) -> None:
         val_dataset = setup_dataset(
             tokenizer,
@@ -322,17 +316,26 @@ def train(config: SFTConfig):
             raw_dataset=val_raw_dataset,
             renderer=renderer,
         )
-        val_dataloader = setup_dataloader(val_dataset, config.val.data)
-
-        # No train/eval switch: no dropout in these models, and toggling would trigger torch.compile recompilation
-        mean_loss, nan_count = run_eval_loop(val_dataloader)
-        if nan_count > 0:
-            logger.warning(f"Validation at step {step}: {nan_count} batches had NaN loss")
-        if mean_loss != mean_loss:
-            logger.warning(f"Validation at step {step} had no valid tokens")
+        val_data = config.val.data
+        val_dataloader = setup_dataloader(
+            val_dataset, val_data, with_packing_metadata=uses_packed_cp, pack_sequences=pack_sequences, evaluation=True
+        )
+        mean_loss, count, invalid = evaluate_sft(
+            model,
+            val_dataloader,
+            compute_loss,
+            seq_len=val_data.seq_len,
+            with_packing_metadata=uses_packed_cp,
+            group=dp_cp_group,
+            device="cuda",
+        )
+        if invalid:
+            logger.warning(f"Validation at step {step} had {invalid} nonfinite local losses")
+        elif not count:
+            logger.warning(f"Validation at step {step} had no supervised targets")
         else:
-            logger.success(f"Validation | Step {step} | Loss {mean_loss:.4f}")
-        monitor.log({"val/loss": mean_loss, "step": step}, step=step)
+            logger.success(f"Validation | Step {step} | Loss {mean_loss:.4f} | Targets {count}")
+        monitor.log({"val/loss": mean_loss, "val/tokens": count, "step": step}, step=step)
 
     gc_handler = GarbageCollection(config.gc.interval) if config.gc else None
 
@@ -358,8 +361,9 @@ def train(config: SFTConfig):
         forward_backward_start_time = time.perf_counter()
 
         step_loss_sum = torch.tensor(0.0, device="cuda")
-        step_local_token_count = torch.tensor(0, dtype=torch.int64, device="cuda")
-        nan_loss_count = torch.tensor(0, device="cuda")
+        counts = torch.zeros(2, dtype=torch.int64, device="cuda")
+        step_local_token_count = counts[0]
+        entries_before = dataset.local_entries_read
         is_moe_model = is_tt_moe_model(model)
         moe_stats = (
             {
@@ -382,13 +386,8 @@ def train(config: SFTConfig):
 
             step_local_token_count += local_token_count
 
-            if torch.isnan(local_loss_sum.detach()):
-                nan_loss_count += 1
-                logger.warning("Local loss is nan, excluding this micro step from backward")
-                scaled_loss = torch.nan_to_num(local_loss_sum, nan=0.0) / grad_accum_steps
-            else:
-                step_loss_sum += local_loss_sum.detach()
-                scaled_loss = local_loss_sum / grad_accum_steps
+            step_loss_sum += local_loss_sum.detach()
+            scaled_loss = local_loss_sum / grad_accum_steps
 
             with maybe_record_function("backward"):
                 scaled_loss.backward()
@@ -409,15 +408,24 @@ def train(config: SFTConfig):
         # All-reduce token counts and rescale gradients to get a global token-weighted mean.
         # FSDP already divided grads by fsdp_gradient_divide_factor, so we undo that and
         # divide by the true global token count instead.
-        global_step_token_count = step_local_token_count.clone()
-        dist.all_reduce(global_step_token_count, op=dist.ReduceOp.SUM, group=dp_cp_group)
-        global_token_count_val = global_step_token_count.item()
+        # CP peers read the same documents. Count their supervised token shards on every
+        # peer, but only one copy of the rank's newly visited dataset entries.
+        if cp_rank == 0:
+            counts[1].fill_(dataset.local_entries_read - entries_before)
+        dist.all_reduce(counts, op=dist.ReduceOp.SUM, group=dp_cp_group)
+        global_token_count_val, global_entries_read = counts.tolist()
 
-        if global_token_count_val > 0:
-            grad_scale = parallel_dims.fsdp_gradient_divide_factor * grad_accum_steps / global_token_count_val
-            for param in model.parameters():
-                if param.grad is not None:
-                    param.grad.mul_(grad_scale)
+        dist.all_reduce(step_loss_sum, op=dist.ReduceOp.SUM, group=dp_cp_group)
+        if not global_token_count_val:
+            raise ValueError(f"SFT step {progress.step} contains no supervised targets")
+        batch_loss = step_loss_sum.item() / global_token_count_val
+        if not math.isfinite(batch_loss):
+            raise FloatingPointError(f"Nonfinite SFT loss at step {progress.step} before the optimizer update")
+
+        grad_scale = parallel_dims.fsdp_gradient_divide_factor * grad_accum_steps / global_token_count_val
+        for param in model.parameters():
+            if param.grad is not None:
+                param.grad.mul_(grad_scale)
 
         # Run validation after forward-backward (so torch.compile sees training graph first) but before
         # optimizer step (so eval_on_start evaluates untrained weights)
@@ -427,20 +435,14 @@ def train(config: SFTConfig):
         ):
             run_validation(progress.step)
 
-        # Compute the global mean loss for logging.
-        dist.all_reduce(step_loss_sum, op=dist.ReduceOp.SUM, group=dp_cp_group)
-        dist.all_reduce(nan_loss_count, op=dist.ReduceOp.SUM)
-        if global_token_count_val > 0:
-            batch_loss = (step_loss_sum / global_token_count_val).item()
-        else:
-            batch_loss = 0.0
-        nan_loss_count = nan_loss_count.item()
-
         grad_norm: torch.Tensor | None = None
         if config.optim.max_norm is not None:
             logger.debug(f"Clipping gradients with max norm {config.optim.max_norm}")
             grad_norm = clip_grad_norm_(
-                model.parameters(), max_norm=config.optim.max_norm, ep_enabled=parallel_dims.ep_enabled
+                model.parameters(),
+                max_norm=config.optim.max_norm,
+                parallel_dims=parallel_dims,
+                ep_comm_backend=config.model.ep_comm_backend,
             )
             if grad_norm.device.type == "cpu":
                 grad_norm = grad_norm.to(torch.device("cuda"))
@@ -453,6 +455,11 @@ def train(config: SFTConfig):
         # Update learning rate scheduler
         current_lr = optimizer.param_groups[0]["lr"]
         scheduler.step()
+
+        # Commit the same completed update to interval checkpoints, final checkpoints and metrics.
+        num_tokens = config.data.seq_len * config.data.batch_size
+        progress.total_tokens += num_tokens
+        progress.total_samples += global_entries_read
 
         # Checkpoint the step we just finished. The last step's checkpoint is written once after
         # the loop, so skip it here to avoid a double-save.
@@ -487,16 +494,6 @@ def train(config: SFTConfig):
         if memory_profiler is not None:
             memory_profiler.step()
 
-        # Compute step metrics. CP shards the same sequences across cp ranks
-        # (sequence-sharded data parallelism on the seq dim), so the unique
-        # training tokens per step is dp_size * (batch_per_dp_rank * seq).
-        # The `dp` mesh excludes cp by construction (parallel_dims.py), mirroring
-        # the RL trainer's accounting (rl/train.py).
-        dp_size = parallel_dims.get_mesh("dp").size()
-        num_local_tokens = config.data.seq_len * (config.data.batch_size // dp_size)
-        num_tokens = dp_size * num_local_tokens
-        progress.total_tokens += num_tokens
-        progress.total_samples = dataset.step
         perf_counter = get_perf_counter(model, config.data.seq_len)
         perf_counter.count_tokens(num_tokens)
         throughput = perf_counter.get_tokens_per_second() or 0
@@ -561,7 +558,7 @@ def train(config: SFTConfig):
 
         loss_log_metrics = {
             "loss/mean": batch_loss,
-            "loss/nan_count": nan_loss_count,
+            "loss/nan_count": 0,
             "step": progress.step,
         }
         # Log tensor stats

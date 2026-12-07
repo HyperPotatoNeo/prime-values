@@ -1,77 +1,76 @@
 ---
 name: install
-description: How to install prime-rl and its optional dependencies. Use when setting up the project, installing extras like deep-gemm for FP8 models, or troubleshooting dependency issues.
+description: Install and verify the isolated Proximax component environment and its pinned native dependencies.
 ---
 
-# Install
+# Install Proximax
 
-## Clone + submodules
+Proximax has its own environment under `.venv`. Run these commands from the repository root.
 
-prime-rl is a monorepo with submodules. Use the install script when bootstrapping a fresh machine:
+| What you need | Where to start |
+| --- | --- |
+| Inspect recipe inputs on a laptop | [Python 3.12 preview](../../README.md#preview-a-run-on-a-laptop) |
+| Resolve configs and run training on the supported Linux host | [Native training environment](#native-training-environment) |
+| Validate the config wheel on the prepared Linux builder | [Isolated CPU config check](#isolated-cpu-config-check) |
 
-```bash
-bash scripts/install.sh   # clones, inits submodules, installs uv, runs `uv sync --all-extras`
-```
+## Native training environment
 
-For an existing clone, init submodules explicitly:
-
-```bash
-git submodule update --init --recursive
-```
-
-## Sync
+On the supported Debian trixie x86_64 builder, prepare the [pinned native toolchain](../../internal/native_tls/README.md#explicit-preparation-and-normal-installation). With its environment exports active, Python 3.12.16 and uv 0.13.6 or later, install into a fresh checkout:
 
 ```bash
-uv sync                    # core only
-uv sync --group dev        # + pytest, ruff, pre-commit
-uv sync --all-extras       # recommended: envs, flash-attn, flash-attn-cute, etc.
+bash scripts/install.sh
 ```
 
-The `envs` extra installs environments listed under `[project.optional-dependencies].envs`, resolved through `[tool.uv.sources]`. Adding a new env means adding its package name to `envs` and its editable source path to `[tool.uv.sources]`.
+The script runs
+`uv sync --locked --extra flash-attn --extra flash-attn-3 --extra flash-attn-4 --extra envs`
+into the component's `.venv`,
+then checks certificate trust and verifies actual dependency identities, source
+locations and native configs. See the [native runtime validation procedure](../../internal/native_tls/VALIDATION.md) for image and environment requirements.
 
-When bumping a package past the workspace-wide `exclude-newer = "7 days"` window, add it (and any newly-required transitives) to `[tool.uv.exclude-newer-package]` before refreshing `uv.lock`.
+`src/` and local `packages/` remain editable. Verifiers, renderers,
+prime-pydantic-config and reverse-text are installed from the immutable Git
+revisions in `pyproject.toml` and `uv.lock`. These builds retain genuine Git-derived
+versions; do not flatten those dependencies into source archives or fabricate
+SCM versions. Changing a pin requires reviewing the new source and lock delta.
 
-## Optional extras
-
-### NemotronH (Mamba SSD kernels)
+After installation:
 
 ```bash
-CUDA_HOME=/usr/local/cuda uv pip install mamba-ssm
+uv run --locked --no-sync python scripts/check_install.py
+uv run --locked --no-sync pytest tests/unit -m 'not gpu'
 ```
 
-Requires `nvcc`. Without `mamba-ssm`, NemotronH falls back to HF's pure-PyTorch SSD path, which computes softplus in bf16 and yields ~0.4 KL divergence vs vLLM. Do **not** install `causal-conv1d` unless your GPU arch matches the prebuilt kernels — the code falls back to `nn.Conv1d` when it's absent.
+Start training from [native profiles](../../configs/native/README.md). Supported
+native examples are reverse-text and RG mix; the latter requires a separately
+prepared dataset. GPU execution and model capacity require their own checks.
+No credentials or model downloads are part of the config-only install check.
 
-### FP8 inference (GLM-5-FP8, etc.)
+## Isolated CPU config check
+
+On the same prepared Linux builder, the config-only check needs no GPU. Keep the native environment exports active so the pinned Harmony source can build:
 
 ```bash
-uv sync --group fp8-inference   # installs the prebuilt deep-gemm wheel
+uv run --no-project --python 3.12 scripts/check_slim_install.py
 ```
 
-### Trainer DeepEP backend
+It builds the config wheel, installs it and the exact native Git dependencies
+into a new temporary environment, constrains selected package versions to the
+component lock, runs `uv pip check`, and parses a real reverse-text config.
+It checks that training libraries stay unimported and the slim SLURM template
+remains absent. The temporary directory and JSON result are retained for review;
+`--output NEW_DIRECTORY` chooses their location. This checks the pinned native
+profile, not arbitrary minimum dependency versions or GPU execution.
 
-`scripts/install_ep_kernels.sh` auto-detects the CUDA toolkit matching torch and the GPU arch, builds NVSHMEM + DeepEP from source, and skips if `deep_ep` already imports.
+## Dependency changes
 
-```bash
-bash scripts/install_ep_kernels.sh
-```
+The component preserves the Torch 2.13/CUDA 13, vLLM 0.32 and Transformers 5.19
+family. FlashAttention 4 is pinned to the official `flash-attn-4==4.0.0b40`, which
+accepts the locked TVM-FFI; do not move it without repeating the checks in
+[attention selection](../../docs/attention.md). Optional historical extras and model
+backends are not validated merely by installing them; do not add them to the
+default setup or bypass native dependency constraints to make an import pass.
 
-Flags: `--workspace DIR`, `--deepep-ref REF` (default `73b6ea4`), `--nvshmem-ver VER` (default `3.3.24`), `--configure-drivers` (multi-node IBGDA; needs sudo + reboot).
-
-Verify: `uv run python -c 'import deep_ep; print(deep_ep.__file__)'`.
-
-### llm-d router backend
-
-Multi-node / disaggregated deployments can route through the upstream llm-d Endpoint Picker instead of `vllm-router` (set `[...deployment.router] type = "llm-d"`). It needs three native binaries — install once:
-
-```bash
-bash scripts/install_llmd.sh   # builds epp + pd-sidecar from a pinned llm-d-router commit (vendored Go), fetches envoy
-```
-
-Binaries land in `third_party/llmd/bin/{epp,envoy,pd-sidecar}` (a shared path, so SLURM nodes see them). `epp` is pinned to the commit that includes the `vllmhttp-parser` (PR #1248) so prime-rl's renderer/TITO `/inference/v1/generate` path routes correctly. Override the pin with `LLMD_ROUTER_REF=<sha>`. The EPP + Envoy + endpoints configs are rendered from `templates/llmd/*.yaml.j2` (included into the SLURM script); only the per-node IPv4 addresses are filled in inline at launch time.
-
-## Key files
-
-- `pyproject.toml` — dependencies, extras, dependency groups
-- `uv.lock` — pinned lockfile (refresh with `uv sync --all-extras`)
-- `scripts/install.sh` — bootstrap installer
-- `scripts/install_ep_kernels.sh` — DeepEP build script
+Review `pyproject.toml` and `uv.lock` together. Keep the existing supply-chain
+cooldown policy, avoid unrelated package updates, and use `uv lock --check` after
+changes. Preserve actual installation errors and declared metadata exceptions;
+never repair installed package metadata or manually modify `.venv`.

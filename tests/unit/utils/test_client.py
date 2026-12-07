@@ -3,10 +3,37 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
-from verifiers.v1.clients.config import EvalClientConfig
+import pytest
+from verifiers.v1.configs.client import EvalClientConfig
 
 from prime_rl.configs.shared import ClientConfig
-from prime_rl.utils.client import _is_retryable_lora_error, load_lora_adapter, setup_clients
+from prime_rl.utils.client import _is_retryable_lora_error, check_health, load_lora_adapter, setup_clients
+
+
+def test_health_allows_a_missing_route_and_bounds_unresponsive_replicas():
+    async def scenario():
+        async with httpx.AsyncClient(
+            base_url="http://legacy", transport=httpx.MockTransport(lambda request: httpx.Response(404)), timeout=None
+        ) as legacy:
+            await check_health([legacy], timeout=1)
+
+        cancelled = []
+
+        async def hanging(request):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(request.url.host)
+
+        async with (
+            httpx.AsyncClient(base_url="http://first", transport=httpx.MockTransport(hanging), timeout=None) as first,
+            httpx.AsyncClient(base_url="http://second", transport=httpx.MockTransport(hanging), timeout=None) as second,
+        ):
+            with pytest.raises(TimeoutError, match="not ready"):
+                await asyncio.wait_for(check_health([first, second], timeout=0.02), timeout=1)
+            assert sorted(cancelled) == ["first", "second"]
+
+    asyncio.run(scenario())
 
 
 def test_is_retryable_lora_error_returns_true_for_404():

@@ -2,21 +2,22 @@
 """
 Run a single benchmark configuration and output JSON results.
 
-This script wraps the prime-rl training with --bench.output-json to get
+This script runs Prime Values training with --bench.output-json to get
 metrics directly without parsing console output.
 """
 
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 
-import torch
 from pydantic import Field
 
 from prime_rl.utils.config import BaseConfig, cli
@@ -97,15 +98,9 @@ class BenchmarkConfig(BaseConfig):
     docker_image: Annotated[str | None, Field(description="Docker image used for the benchmark")] = None
 
     # Metadata set by the script
-    device_name: Annotated[str, Field(description="Device name. This is set automatically by the script.")] = (
-        torch.cuda.get_device_name()
-    )
-    commit_sha: Annotated[str, Field(description="Commit SHA. This is set automatically by the script.")] = (
-        get_commit_sha()
-    )
-    timestamp: Annotated[str, Field(description="Timestamp. This is set automatically by the script.")] = datetime.now(
-        timezone.utc
-    ).isoformat()
+    device_name: Annotated[str | None, Field(description="GPU detected when executing the benchmark.")] = None
+    commit_sha: str = Field(default_factory=get_commit_sha)
+    timestamp: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     success: Annotated[bool, Field(description="Success. This is set automatically by the script.")] = True
     error_reason: Annotated[str | None, Field(description="Error reason. This is set automatically by the script.")] = (
         None
@@ -115,7 +110,7 @@ class BenchmarkConfig(BaseConfig):
     ] = None
 
 
-def build_command(config: BenchmarkConfig) -> list[str]:
+def build_command(config: BenchmarkConfig, metrics_path: Path | None = None) -> list[str]:
     """Build the benchmark command from config."""
     # Determine training script
     if config.type == "rl":
@@ -138,7 +133,7 @@ def build_command(config: BenchmarkConfig) -> list[str]:
         "--model.attn",
         config.attention,
         "--bench.output-json",
-        str(config.output),
+        str(metrics_path or config.output),
         "--model.compile",
         "--dist-timeout-seconds",
         str(config.timeout),
@@ -200,15 +195,29 @@ def dummy_metrics() -> dict:
 
 def run_benchmark(config: BenchmarkConfig) -> None:
     """Run a single benchmark and write results to output path."""
-    cmd = build_command(config)
-    print(f"Running: {' '.join(cmd)}")
-
     if config.dry_run:
+        print(shlex.join(build_command(config)))
         return
 
+    config.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=config.output.parent) as work:
+        metrics_path = Path(work) / "metrics.json"
+        _run_and_record(config, metrics_path)
+
+
+def _run_and_record(config: BenchmarkConfig, metrics_path: Path) -> None:
+    import torch
+
+    config.success = True
+    config.error_reason = None
+    cmd = build_command(config, metrics_path)
+    print(f"Running: {shlex.join(cmd)}")
     start_time = time.perf_counter()
     try:
-        config.output.parent.mkdir(parents=True, exist_ok=True)
+        detected = torch.cuda.get_device_name()
+        if config.device_name is not None and config.device_name != detected:
+            raise ValueError(f"Requested benchmark device {config.device_name!r}, detected {detected!r}")
+        config.device_name = detected
         result = subprocess.run(
             cmd,
             capture_output=True,
@@ -221,13 +230,13 @@ def run_benchmark(config: BenchmarkConfig) -> None:
             config.success = False
             config.error_reason = extract_oom_error_reason(output) or f"Non-zero exit code: {result.returncode}"
             print(f"Process exited with code {result.returncode}: {output}")
-        if not config.output.exists():
+        if not metrics_path.is_file():
             config.success = False
             config.error_reason = config.error_reason or extract_oom_error_reason(output) or "No JSON output written"
             print(f"Process exited with code {result.returncode}: {output}")
             print("Benchmark completed but no JSON output was written")
         else:
-            with open(config.output) as f:
+            with metrics_path.open() as f:
                 metrics = json.load(f)
             lines = output.splitlines()
             print("\n".join(lines))
@@ -251,8 +260,10 @@ def run_benchmark(config: BenchmarkConfig) -> None:
         "metrics": metrics,
     }
 
-    with open(config.output, "w") as f:
+    result_path = metrics_path.with_name("result.json")
+    with result_path.open("w") as f:
         json.dump(final_result, f, indent=2)
+    result_path.replace(config.output)
 
     print(f"Results written to {config.output}", file=sys.stderr)
 

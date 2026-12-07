@@ -1,0 +1,11 @@
+# Apply after a native RL recipe. All five AllenAI base sizes share this prompt format.
+[model]
+name = "allenai/olmicro-275m-base"
+
+[trainer.model]
+impl = "custom"
+attn = "auto"
+
+[orchestrator.renderer]
+name = "custom"
+import_path = "prime_rl.utils.olmicro_renderer.OlmicroRenderer"

@@ -14,12 +14,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Iterator, Literal
 
+from prime_rl.orchestrator.proof_metrics import proof_metrics
 from prime_rl.orchestrator.utils import compute_pass_metrics
+from prime_rl.orchestrator.wire_compat import canonical_duel_fields
 
 if TYPE_CHECKING:
     from prime_rl.orchestrator.types import Rollout
 
 Subset = Literal["all", "effective"]
+
+
+def _group_key(rollout):
+    return rollout.env_name, getattr(rollout, "eval_step", None), rollout.group_id
 
 
 class Stat:
@@ -98,7 +104,7 @@ class TimingMetrics(StatGroup):
 
     @property
     def generation(self) -> Stat:
-        return Stat([r.timing.generation.duration for r in self.rollouts])
+        return Stat([r.timing.agent.duration for r in self.rollouts])
 
     @property
     def finalize(self) -> Stat:
@@ -110,7 +116,12 @@ class TimingMetrics(StatGroup):
 
     @property
     def total(self) -> Stat:
-        return Stat([sum(getattr(r.timing, p).duration for p in self.PHASES) for r in self.rollouts])
+        return Stat(
+            [
+                sum(getattr(r.timing, "agent" if p == "generation" else p).duration for p in self.PHASES)
+                for r in self.rollouts
+            ]
+        )
 
     def stats(self) -> dict[str, Stat]:
         return {**{phase: getattr(self, phase) for phase in self.PHASES}, "total": self.total}
@@ -125,11 +136,13 @@ class CustomMetrics(StatGroup):
         self.attr = attr
 
     def stats(self) -> dict[str, Stat]:
-        names = sorted({name for r in self.rollouts for name in getattr(r, self.attr)})
-        return {
-            name: Stat([getattr(r, self.attr)[name] for r in self.rollouts if name in getattr(r, self.attr)])
-            for name in names
-        }
+        observed: dict[str, list[float]] = {}
+        for rollout in self.rollouts:
+            values = canonical_duel_fields(getattr(rollout, self.attr))
+            for name, value in values.items():
+                if value is not None:
+                    observed.setdefault(name, []).append(value.value if self.attr == "rewards" else value)
+        return {name: Stat(observed[name]) for name in sorted(observed)}
 
 
 class RolloutMetrics:
@@ -214,7 +227,7 @@ class RolloutMetrics:
         ``solved_some`` (the mixed remainder — the GRPO-signal groups)."""
         groups: dict = {}
         for r in self.rollouts:
-            groups.setdefault(r.group_id, []).append(r)
+            groups.setdefault(_group_key(r), []).append(r)
         n_groups = len(groups)
         solved_none = sum(1 for g in groups.values() if sum(r.reward for r in g) == 0)
         solved_all = sum(1 for g in groups.values() if all(r.reward == 1.0 for r in g))
@@ -247,6 +260,10 @@ class RolloutMetrics:
             out |= {f"{p}/error/{t}": float(count) for t, count in self.error_types().items()}
         out |= {f"{p}/stop_condition/{k}": v for k, v in self.stop_conditions().items()}
         out |= {f"{p}/{k}": v for k, v in self.solve_rates().items()}
+        # A completion marker includes every dispatch slot, including siblings
+        # outside this window or dropped by the effective-subset filters.
+        proof = proof_metrics(self.rollouts, use_completion_markers=subset == "all")
+        out |= {f"{p}/proof/{key}": value for key, value in proof.items()}
         return out
 
 
@@ -304,7 +321,7 @@ class EvalMetrics(RolloutMetrics):
             return {}
         by_example: dict = {}
         for r in self.rollouts:
-            by_example.setdefault(r.group_id, []).append(r.reward)
+            by_example.setdefault(_group_key(r), []).append(r.reward)
         per_example = [compute_pass_metrics(rs) for rs in by_example.values()]
         keys = sorted({k for d in per_example for k in d})
         return {k: sum(d[k] for d in per_example if k in d) / sum(1 for d in per_example if k in d) for k in keys}
@@ -374,7 +391,8 @@ class EvalRollouts:
             return self._group_size
         counts: dict = {}
         for r in self.rollouts:
-            counts[r.group_id] = counts.get(r.group_id, 0) + 1
+            key = _group_key(r)
+            counts[key] = counts.get(key, 0) + 1
         return max(counts.values(), default=0)
 
     @property

@@ -1,0 +1,120 @@
+# Short proposer-first proof training example. Edit the task paths and frozen judge URL for your site.
+elastic_execution = true
+execution_time_limit_seconds = 7200
+output_dir = "nemotron-duel-smoke"
+max_steps = 3
+seq_len = 16384
+
+[model]
+name = "Qwen/Qwen3.5-4B"
+
+[ckpt]
+interval = 1
+keep_last = 2
+
+[trainer.wandb]
+project = "prime-values"
+name = "nemotron-duel-policy"
+offline = true
+
+[orchestrator.wandb]
+project = "prime-values"
+name = "nemotron-duel-smoke"
+offline = true
+
+[trainer.model]
+impl = "hf"
+compile = "None"
+ac_offloading = "None"
+attn = "auto"
+qwen3_5_stable_packing = true
+ep = 1
+optim_cpu_offload = false
+optimization_dtype = "float32"
+reduce_dtype = "float32"
+
+[trainer.optim]
+lr = 1e-6
+
+[inference]
+seed = 20261109
+enable_prefix_caching = true
+gpu_memory_utilization = 0.85
+vllm_extra = {generation_config = "vllm", gdn_prefill_backend = "triton"}
+
+[inference.model]
+max_model_len = 16384
+
+[inference.server]
+salt_cache_by_weight_version = true
+
+[orchestrator]
+batch_size = 8
+group_size = 8
+max_inflight_rollouts = 8
+
+[orchestrator.model.client.headers]
+Connection = "close"
+
+[orchestrator.renderer]
+name = "qwen3.5"
+enable_thinking = true
+
+[orchestrator.train.sampling]
+temperature = 1.0
+max_completion_tokens = 2048
+extra_body = {top_p = 1.0, top_k = -1, min_p = 0.0, repetition_penalty = 1.0, presence_penalty = 0.0, frequency_penalty = 0.0}
+
+[[orchestrator.train.env]]
+name = "nemotron_duel_rl"
+pool = {type = "static", num_workers = 1}
+
+[orchestrator.train.env.algo]
+type = "duel_rl"
+advantage_mode = "centered"
+# Gives the Adversary policy-gradient credit. This parent uses each role's group mean as its baseline.
+train_critic = true
+
+[orchestrator.train.env.env]
+id = "nemotron_duel_rl"
+
+[orchestrator.train.env.env.agent]
+harness = {id = "nemotron_duel_rl"}
+runtime = {type = "subprocess"}
+network_notice = false
+
+[orchestrator.train.env.env.taskset]
+id = "nemotron_duel_rl"
+dataset_path = "tasks/nemotron/examples/proofs.jsonl"
+dataset_sha256 = "67bc196e7dd665c34107bcd76ab0e15d899eaacf1f54c0870ab0065d71a62861"
+
+[orchestrator.train.env.env.taskset.task]
+# The frozen judge and policy use the same tokenizer revision.
+model_snapshot = "Qwen/Qwen3.5-4B"
+# Give each logical run a different journal on the shared volume.
+journal_dir = "outputs/journals/nemotron-duel"
+qwen_url = "http://127.0.0.1:8100/v1"
+qwen_model = "Qwen/Qwen3.5-4B"
+group_size = 8
+judge_profile = "proof_review"
+qwen_verdict_followup = true
+qwen_output_tokens = 8192
+sol_mode = "off"
+
+[orchestrator.train.env.env.taskset.task.duel_rl]
+protocol = "proposer_first_duel"
+adversary_turns = 1
+ally_turns = 1
+history_mode = "visible_only"
+turn_budget = 2048
+inference_context = 16384
+trainer_context = 16384
+qwen_context = 32768
+judge_output_tokens = 8192
+
+[deployment]
+type = "multi_node"
+gpus_per_node = 8
+num_train_nodes = 1
+num_infer_nodes = 1
+num_infer_replicas = 1

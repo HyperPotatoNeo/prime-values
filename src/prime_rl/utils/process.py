@@ -10,7 +10,7 @@ import setproctitle
 
 from prime_rl.utils.logger import get_logger
 
-PRIME_RL_PROC_PREFIX = "PRIME-RL"
+PRIME_RL_PROC_PREFIX = "Proximax"
 
 
 # Applied to every launched component (trainer, orchestrator, inference).
@@ -31,6 +31,22 @@ DEFAULT_INFERENCE_ENV_VARS: dict[str, str] = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "4200",
     "UCX_TLS": "all",
 }
+
+
+def prepare_rollout_file_limit() -> int:
+    """Give environment workers the descriptor capacity used by the multi-node Slurm launcher."""
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = 65_536 if hard == resource.RLIM_INFINITY else min(65_536, hard)
+    if soft == resource.RLIM_INFINITY or soft >= target:
+        return soft
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (OSError, ValueError) as exc:
+        get_logger().warning(f"Could not raise the rollout open-file limit from {soft} to {target}: {exc}")
+        return soft
+    return target
 
 
 def set_proc_title(name: str) -> None:
@@ -69,16 +85,30 @@ def cleanup_process(pid: int, sig: int = signal.SIGTERM):
         os.kill(pid, sig)
 
 
-def cleanup_processes(processes: list[Popen]):
-    """Cleanup a list of subprocesses by killing their entire process trees."""
+def cleanup_processes(processes: list[Popen], *, supervisors: set[Popen] | None = None):
+    """Let supervised roles drain their own children. Other roles receive tree-wide TERM."""
+    draining = {}
     for process in processes:
         if process.poll() is not None:
             continue
-        cleanup_process(process.pid, signal.SIGTERM)
+        if supervisors and process in supervisors:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                # Retain descendant identities in case the supervisor exits before its children.
+                draining[process] = psutil.Process(process.pid).children(recursive=True)
+                process.terminate()
+        else:
+            cleanup_process(process.pid, signal.SIGTERM)
+
+    # The orchestrator must close its clients before we wait for inference to drain them.
+    for process in processes:
         try:
             process.wait(timeout=60)
         except subprocess.TimeoutExpired:
             cleanup_process(process.pid, signal.SIGKILL)
+            process.wait()
+        for descendant in draining.get(process, ()):
+            with contextlib.suppress(psutil.NoSuchProcess):
+                descendant.kill()
         get_logger().debug(f"Cleaned up process {process.pid}")
 
 

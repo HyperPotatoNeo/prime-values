@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 364" width="100%" role="img" aria-labelledby="fig-title fig-desc" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <title id="fig-title">Illustrative elastic placement on four eight-GPU nodes</title>
+  <desc id="fig-desc">Four rows show one possible legal placement as ready nodes grow from one to four. Each node is a box of eight GPUs. Teal square-cornered boxes are trainer nodes and umber round-cornered boxes are inference nodes. With one ready node it waits. With two there is one trainer node and one inference node. With three there is one trainer node and two inference nodes, and an arrow marks the serving join, where the added replica routes only after adopting the policy. With four there are two trainer nodes and two inference nodes, and a bracket over both trainer nodes marks the trainer reshape, which happens at a certified checkpoint after the prior generation is fenced. The figure is illustrative and implies no timing or speed.</desc>
+  <defs>
+    <marker id="arrow-umber" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+      <path d="M0 0 L12 6 L0 12 Z" fill="#6b5541"/>
+    </marker>
+    <marker id="arrow-teal" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+      <path d="M0 0 L12 6 L0 12 Z" fill="#11767c"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="680" height="364" fill="#f7f4ec"/>
+  <g fill="#1f2328">
+    <text x="22" y="55" font-size="25" font-weight="700">1</text>
+    <text x="42" y="54" font-size="18" fill="#4a463f">ready</text>
+    <text x="22" y="131" font-size="25" font-weight="700">2</text>
+    <text x="42" y="130" font-size="18" fill="#4a463f">ready</text>
+    <text x="22" y="207" font-size="25" font-weight="700">3</text>
+    <text x="42" y="206" font-size="18" fill="#4a463f">ready</text>
+    <text x="22" y="325" font-size="25" font-weight="700">4</text>
+    <text x="42" y="324" font-size="18" fill="#4a463f">ready</text>
+  </g>
+  <g transform="translate(112 20)">
+    <rect x="1" y="1" width="70" height="50" rx="6" fill="none" stroke="#8a877f" stroke-width="2" stroke-dasharray="6 5"/>
+    <g fill="none" stroke="#8a877f" stroke-width="1.5">
+      <rect x="8" y="9" width="11" height="15" rx="1.5"/><rect x="23" y="9" width="11" height="15" rx="1.5"/><rect x="38" y="9" width="11" height="15" rx="1.5"/><rect x="53" y="9" width="11" height="15" rx="1.5"/>
+      <rect x="8" y="28" width="11" height="15" rx="1.5"/><rect x="23" y="28" width="11" height="15" rx="1.5"/><rect x="38" y="28" width="11" height="15" rx="1.5"/><rect x="53" y="28" width="11" height="15" rx="1.5"/>
+    </g>
+  </g>
+  <g transform="translate(112 96)">
+    <rect width="72" height="52" rx="2" fill="#11767c"/>
+    <g fill="#cfe7e5">
+      <rect x="8" y="9" width="11" height="15" rx="1.5"/><rect x="23" y="9" width="11" height="15" rx="1.5"/><rect x="38" y="9" width="11" height="15" rx="1.5"/><rect x="53" y="9" width="11" height="15" rx="1.5"/>
+      <rect x="8" y="28" width="11" height="15" rx="1.5"/><rect x="23" y="28" width="11" height="15" rx="1.5"/><rect x="38" y="28" width="11" height="15" rx="1.5"/><rect x="53" y="28" width="11" height="15" rx="1.5"/>
+    </g>
+  </g>
+  <g transform="translate(196 96)">
+    <rect x="1.25" y="1.25" width="69.5" height="49.5" rx="12" fill="#f1e9dd" stroke="#6b5541" stroke-width="2.5"/>
+    <g fill="#6b5541">
+      <rect x="8" y="9" width="11" height="15" rx="1.5"/><rect x="23" y="9" width="11" height="15" rx="1.5"/><rect x="38" y="9" width="11" height="15" rx="1.5"/><rect x="53" y="9" width="11" height="15" rx="1.5"/>
+      <rect x="8" y="28" width="11" height="15" rx="1.5"/><rect x="23" y="28" width="11" height="15" rx="1.5"/><rect x="38" y="28" width="11" height="15" rx="1.5"/><rect x="53" y="28" width="11" height="15" rx="1.5"/>
+    </g>
+  </g>
+  <g transform="translate(112 172)">
+    <rect width="72" height="52" rx="2" fill="#11767c"/>
+    <g fill="#cfe7e5">
+      <rect x="8" y="9" width="11" height="15" rx="1.5"/><rect x="23" y="9" width="11" height="15" rx="1.5"/><rect x="38" y="9" width="11" height="15" rx="1.5"/><rect x="53" y="9" width="11" height="15" rx="1.5"/>
+      <rect x="8" y="28" width="11" height="15" rx="1.5"/><rect x="23" y="28" width="11" height="15" rx="1.5"/><rect x="38" y="28" width="11" height="15" rx="1.5"/><rect x="53" y="28" width="11" height="15" rx="1.5"/>
+    </g>
+  </g>
+  <g transform="translate(196 172)">
+    <rect x="1.25" y="1.25" width="69.5" height="49.5" rx="12" fill="#f1e9dd" stroke="#6b5541" stroke-width="2.5"/>
+    <g fill="#6b5541">
+      <rect x="8" y="9" width="11" height="15" rx="1.5"/><rect x="23" y="9" width="11" height="15" rx="1.5"/><rect x="38" y="9" width="11" height="15" rx="1.5"/><rect x="53" y="9" width="11" height="15" rx="1.5"/>
+      <rect x="8" y="28" width="11" height="15" rx="1.5"/><rect x="23" y="28" width="11" height="15" rx="1.5"/><rect x="38" y="28" width="11" height="15" rx="1.5"/><rect x="53" y="28" width="11" height="15" rx="1.5"/>
+    </g>
+  </g>
+  <g transform="translate(280 172)">
+    <rect x="1.25" y="1.25" width="69.5" height="49.5" rx="12" fill="#f1e9dd" stroke="#6b5541" stroke-width="2.5"/>
+    <g fill="#6b5541">
+      <rect x="8" y="9" width="11" height="15" rx="1.5"/><rect x="23" y="9" width="11" height="15" rx="1.5"/><rect x="38" y="9" width="11" height="15" rx="1.5"/><rect x="53" y="9" width="11" height="15" rx="1.5"/>
+      <rect x="8" y="28" width="11" height="15" rx="1.5"/><rect x="23" y="28" width="11" height="15" rx="1.5"/><rect x="38" y="28" width="11" height="15" rx="1.5"/><rect x="53" y="28" width="11" height="15" rx="1.5"/>
+    </g>
+  </g>
+  <g transform="translate(112 290)">
+    <rect width="72" height="52" rx="2" fill="#11767c"/>
+    <g fill="#cfe7e5">
+      <rect x="8" y="9" width="11" height="15" rx="1.5"/><rect x="23" y="9" width="11" height="15" rx="1.5"/><rect x="38" y="9" width="11" height="15" rx="1.5"/><rect x="53" y="9" width="11" height="15" rx="1.5"/>
+      <rect x="8" y="28" width="11" height="15" rx="1.5"/><rect x="23" y="28" width="11" height="15" rx="1.5"/><rect x="38" y="28" width="11" height="15" rx="1.5"/><rect x="53" y="28" width="11" height="15" rx="1.5"/>
+    </g>
+  </g>
+  <g transform="translate(196 290)">
+    <rect width="72" height="52" rx="2" fill="#11767c"/>
+    <g fill="#cfe7e5">
+      <rect x="8" y="9" width="11" height="15" rx="1.5"/><rect x="23" y="9" width="11" height="15" rx="1.5"/><rect x="38" y="9" width="11" height="15" rx="1.5"/><rect x="53" y="9" width="11" height="15" rx="1.5"/>
+      <rect x="8" y="28" width="11" height="15" rx="1.5"/><rect x="23" y="28" width="11" height="15" rx="1.5"/><rect x="38" y="28" width="11" height="15" rx="1.5"/><rect x="53" y="28" width="11" height="15" rx="1.5"/>
+    </g>
+  </g>
+  <g transform="translate(280 290)">
+    <rect x="1.25" y="1.25" width="69.5" height="49.5" rx="12" fill="#f1e9dd" stroke="#6b5541" stroke-width="2.5"/>
+    <g fill="#6b5541">
+      <rect x="8" y="9" width="11" height="15" rx="1.5"/><rect x="23" y="9" width="11" height="15" rx="1.5"/><rect x="38" y="9" width="11" height="15" rx="1.5"/><rect x="53" y="9" width="11" height="15" rx="1.5"/>
+      <rect x="8" y="28" width="11" height="15" rx="1.5"/><rect x="23" y="28" width="11" height="15" rx="1.5"/><rect x="38" y="28" width="11" height="15" rx="1.5"/><rect x="53" y="28" width="11" height="15" rx="1.5"/>
+    </g>
+  </g>
+  <g transform="translate(364 290)">
+    <rect x="1.25" y="1.25" width="69.5" height="49.5" rx="12" fill="#f1e9dd" stroke="#6b5541" stroke-width="2.5"/>
+    <g fill="#6b5541">
+      <rect x="8" y="9" width="11" height="15" rx="1.5"/><rect x="23" y="9" width="11" height="15" rx="1.5"/><rect x="38" y="9" width="11" height="15" rx="1.5"/><rect x="53" y="9" width="11" height="15" rx="1.5"/>
+      <rect x="8" y="28" width="11" height="15" rx="1.5"/><rect x="23" y="28" width="11" height="15" rx="1.5"/><rect x="38" y="28" width="11" height="15" rx="1.5"/><rect x="53" y="28" width="11" height="15" rx="1.5"/>
+    </g>
+  </g>
+  <g>
+    <rect x="456" y="24" width="34" height="22" rx="2" fill="#11767c"/>
+    <text x="502" y="42" font-size="19" fill="#1f2328">trainer</text>
+    <rect x="457.25" y="63.25" width="31.5" height="19.5" rx="8" fill="#f1e9dd" stroke="#6b5541" stroke-width="2.5"/>
+    <text x="502" y="80" font-size="19" fill="#1f2328">inference</text>
+    <rect x="457" y="101" width="32" height="20" rx="4" fill="none" stroke="#8a877f" stroke-width="2" stroke-dasharray="6 5"/>
+    <text x="502" y="118" font-size="19" fill="#1f2328">waiting</text>
+  </g>
+  <line x1="448" y1="198" x2="362" y2="198" stroke="#6b5541" stroke-width="2.5" marker-end="url(#arrow-umber)"/>
+  <text x="456" y="205" font-size="21" font-weight="700" fill="#6b5541">serving join</text>
+  <text x="456" y="229" font-size="18" fill="#3a3631">routes only after</text>
+  <text x="456" y="251" font-size="18" fill="#3a3631">adopting policy</text>
+  <path d="M112 285 V276 H268 V285" fill="none" stroke="#11767c" stroke-width="3" stroke-linejoin="round"/>
+  <line x1="448" y1="276" x2="280" y2="276" stroke="#11767c" stroke-width="2.5" marker-end="url(#arrow-teal)"/>
+  <text x="456" y="283" font-size="21" font-weight="700" fill="#11767c">trainer reshape</text>
+  <text x="456" y="307" font-size="18" fill="#3a3631">at certified checkpoint</text>
+  <text x="456" y="329" font-size="18" fill="#3a3631">prior generation fenced</text>
+</svg>

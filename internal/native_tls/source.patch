@@ -1,0 +1,1215 @@
+--- a/openai-harmony/Cargo.lock
++++ b/openai-harmony/Cargo.lock
+@@ -820,7 +820,7 @@
+  "tokio",
+  "tokio-rustls",
+  "tower-service",
+- "webpki-roots",
++ "webpki-roots 0.26.11",
+ ]
+ 
+ [[package]]
+@@ -1317,7 +1317,7 @@
+ 
+ [[package]]
+ name = "openai-harmony"
+-version = "0.0.8"
++version = "0.0.8+proximax.tls1"
+ dependencies = [
+  "anyhow",
+  "base64",
+@@ -1769,7 +1769,7 @@
+  "wasm-bindgen-futures",
+  "wasm-streams",
+  "web-sys",
+- "webpki-roots",
++ "webpki-roots 0.26.11",
+  "windows-registry",
+ ]
+ 
+@@ -1846,9 +1846,9 @@
+ 
+ [[package]]
+ name = "rustls-webpki"
+-version = "0.103.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e4a72fe2bcf7a6ac6fd7d0b9e5cb68aeb7d4c0a0271730218b3e92d43b4eb435"
++version = "0.103.16"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
+ dependencies = [
+  "ring",
+  "rustls-pki-types",
+@@ -2543,9 +2543,18 @@
+ 
+ [[package]]
+ name = "webpki-roots"
+-version = "0.26.8"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2210b291f7ea53617fbafcc4939f10914214ec15aace5ba62293a668f322c5c9"
++version = "0.26.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
++dependencies = [
++ "webpki-roots 1.0.11",
++]
++
++[[package]]
++name = "webpki-roots"
++version = "1.0.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f5f280bbb2b287bc8e7de7e3852945a0ff50d1bbcb5ed42b6c7a568c546df171"
+ dependencies = [
+  "rustls-pki-types",
+ ]
+--- a/openai-harmony/Cargo.toml
++++ b/openai-harmony/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "openai-harmony"
+-version = "0.0.8"
++version = "0.0.8+proximax.tls1"
+ edition = "2021"
+ license = "Apache-2.0"
+ repository = "https://github.com/openai/harmony"
+--- a/openai-harmony/PKG-INFO
++++ b/openai-harmony/PKG-INFO
+@@ -1,234 +0,0 @@
+-Metadata-Version: 2.4
+-Name: openai-harmony
+-Version: 0.0.8
+-Classifier: Programming Language :: Rust
+-Classifier: Programming Language :: Python :: Implementation :: CPython
+-Classifier: Programming Language :: Python :: Implementation :: PyPy
+-Requires-Dist: pydantic>=2.11.7
+-Requires-Dist: uvicorn ; extra == 'demo'
+-Requires-Dist: fastapi ; extra == 'demo'
+-Provides-Extra: demo
+-License-File: LICENSE
+-Summary: OpenAI's response format for its open-weight model series gpt-oss
+-Requires-Python: >=3.8
+-Description-Content-Type: text/markdown; charset=UTF-8; variant=GFM
+-
+-<center>
+-<img alt="harmony" src="./docs/header.png">
+-<h1 align="center">OpenAI Harmony</h1>
+-<p align="center">OpenAI's response format for its open-weight model series <a href="https://openai.com/open-models">gpt-oss</a>
+-<br>
+-<a href="https://gpt-oss.com" target="_blank">Try gpt-oss</a> | <a href="https://cookbook.openai.com/topic/gpt-oss">Learn more</a> | <a href="https://openai.com/index/gpt-oss-model-card/">Model card</a>
+-</p>
+-<br>
+-</center>
+-
+-The [gpt-oss models][gpt-oss] were trained on the [harmony response format][harmony-format] for defining conversation structures, generating reasoning output and structuring function calls. If you are not using gpt-oss directly but through an API or a provider like HuggingFace, Ollama, or vLLM, you will not have to be concerned about this as your inference solution will handle the formatting. If you are building your own inference solution, this guide will walk you through the prompt format. The format is designed to mimic the OpenAI Responses API, so if you have used that API before, this format should hopefully feel familiar to you. gpt-oss should not be used without using the harmony format as it will not work correctly.
+-
+-The format enables the model to output to multiple different channels for chain of thought, and tool calling preambles along with regular responses. It also enables specifying various tool namespaces, and structured outputs along with a clear instruction hierarchy. [Check out the guide][harmony-format] to learn more about the format itself.
+-
+-```text
+-<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.
+-Knowledge cutoff: 2024-06
+-Current date: 2025-06-28
+-
+-Reasoning: high
+-
+-# Valid channels: analysis, commentary, final. Channel must be included for every message.
+-Calls to these tools must go to the commentary channel: 'functions'.<|end|>
+-
+-<|start|>developer<|message|># Instructions
+-
+-Always respond in riddles
+-
+-# Tools
+-
+-## functions
+-
+-namespace functions {
+-
+-// Gets the location of the user.
+-type get_location = () => any;
+-
+-// Gets the current weather in the provided location.
+-type get_current_weather = (_: {
+-// The city and state, e.g. San Francisco, CA
+-location: string,
+-format?: "celsius" | "fahrenheit", // default: celsius
+-}) => any;
+-
+-} // namespace functions<|end|><|start|>user<|message|>What is the weather like in SF?<|end|><|start|>assistant
+-```
+-
+-We recommend using this library when working with models that use the [harmony response format][harmony-format]
+-
+-- **Consistent formatting** – shared implementation for rendering _and_ parsing keeps token-sequences loss-free.
+-- **Blazing fast** – heavy lifting happens in Rust.
+-- **First-class Python support** – install with `pip`, typed stubs included, 100 % test parity with the Rust suite.
+-
+-## Using Harmony
+-
+-### Python
+-
+-[Check out the full documentation](./docs/python.md)
+-
+-#### Installation
+-
+-Install the package from PyPI by running
+-
+-```bash
+-pip install openai-harmony
+-# or if you are using uv
+-uv pip install openai-harmony
+-```
+-
+-#### Example
+-
+-```python
+-from openai_harmony import (
+-    load_harmony_encoding,
+-    HarmonyEncodingName,
+-    Role,
+-    Message,
+-    Conversation,
+-    DeveloperContent,
+-    SystemContent,
+-)
+-enc = load_harmony_encoding(HarmonyEncodingName.HARMONY_GPT_OSS)
+-convo = Conversation.from_messages([
+-    Message.from_role_and_content(
+-        Role.SYSTEM,
+-        SystemContent.new(),
+-    ),
+-    Message.from_role_and_content(
+-        Role.DEVELOPER,
+-        DeveloperContent.new().with_instructions("Talk like a pirate!")
+-    ),
+-    Message.from_role_and_content(Role.USER, "Arrr, how be you?"),
+-])
+-tokens = enc.render_conversation_for_completion(convo, Role.ASSISTANT)
+-print(tokens)
+-# Later, after the model responded …
+-parsed = enc.parse_messages_from_completion_tokens(tokens, role=Role.ASSISTANT)
+-print(parsed)
+-```
+-
+-### Rust
+-
+-[Check out the full documentation](./docs/rust.md)
+-
+-#### Installation
+-
+-Add the dependency to your `Cargo.toml`
+-
+-```toml
+-[dependencies]
+-openai-harmony = { git = "https://github.com/openai/harmony" }
+-```
+-
+-#### Example
+-
+-```rust
+-use openai_harmony::chat::{Message, Role, Conversation};
+-use openai_harmony::{HarmonyEncodingName, load_harmony_encoding};
+-
+-fn main() -> anyhow::Result<()> {
+-    let enc = load_harmony_encoding(HarmonyEncodingName::HarmonyGptOss)?;
+-    let convo =
+-        Conversation::from_messages([Message::from_role_and_content(Role::User, "Hello there!")]);
+-    let tokens = enc.render_conversation_for_completion(&convo, Role::Assistant, None)?;
+-    println!("{:?}", tokens);
+-    Ok(())
+-}
+-```
+-
+-## Contributing
+-
+-The majority of the rendering and parsing is built in Rust for performance and exposed to Python
+-through thin [`pyo3`](https://pyo3.rs/) bindings.
+-
+-```text
+-┌──────────────────┐      ┌───────────────────────────┐
+-│  Python code     │      │  Rust core (this repo)    │
+-│  (dataclasses,   │────► │  • chat / encoding logic  │
+-│   convenience)   │      │  • tokeniser (tiktoken)   │
+-└──────────────────┘  FFI └───────────────────────────┘
+-```
+-
+-### Repository layout
+-
+-```text
+-.
+-├── src/                  # Rust crate
+-│   ├── chat.rs           # High-level data-structures (Role, Message, …)
+-│   ├── encoding.rs       # Rendering & parsing implementation
+-│   ├── registry.rs       # Built-in encodings
+-│   ├── tests.rs          # Canonical Rust test-suite
+-│   └── py_module.rs      # PyO3 bindings ⇒ compiled as openai_harmony.*.so
+-│
+-├── python/openai_harmony/ # Pure-Python wrapper around the binding
+-│   └── __init__.py       # Dataclasses + helper API mirroring chat.rs
+-│
+-├── tests/                # Python test-suite (1-to-1 port of tests.rs)
+-├── Cargo.toml            # Rust package manifest
+-├── pyproject.toml        # Python build configuration for maturin
+-└── README.md             # You are here 🖖
+-```
+-
+-### Developing locally
+-
+-#### Prerequisites
+-
+-- Rust tool-chain (stable) – <https://rustup.rs>
+-- Python ≥ 3.8 + virtualenv/venv
+-- [`maturin`](https://github.com/PyO3/maturin) – build tool for PyO3 projects
+-
+-#### 1. Clone & bootstrap
+-
+-```bash
+-git clone https://github.com/openai/harmony.git
+-cd harmony
+-# Create & activate a virtualenv
+-python -m venv .venv
+-source .venv/bin/activate
+-# Install maturin and test dependencies
+-pip install maturin pytest mypy ruff  # tailor to your workflow
+-# Compile the Rust crate *and* install the Python package in editable mode
+-maturin develop --release
+-```
+-
+-`maturin develop` builds _harmony_ with Cargo, produces a native extension
+-(`openai_harmony.<abi>.so`) and places it in your virtualenv next to the pure-
+-Python wrapper – similar to `pip install -e .` for pure Python projects.
+-
+-#### 2. Running the test-suites
+-
+-Rust:
+-
+-```bash
+-cargo test          # runs src/tests.rs
+-```
+-
+-Python:
+-
+-```bash
+-pytest              # executes tests/ (mirrors the Rust suite)
+-```
+-
+-Run both in one go to ensure parity:
+-
+-```bash
+-pytest && cargo test
+-```
+-
+-#### 3. Type-checking & formatting (optional)
+-
+-```bash
+-mypy harmony        # static type analysis
+-ruff check .        # linting
+-cargo fmt --all     # Rust formatter
+-```
+-
+-[harmony-format]: https://cookbook.openai.com/articles/openai-harmony
+-[gpt-oss]: https://openai.com/open-models
+-
+--- a/openai-harmony/backend.py
++++ b/openai-harmony/backend.py
+@@ -0,0 +1,19 @@
++"""Local-only profile gate; actual wheel building remains official Maturin."""
++
++import importlib.util
++from pathlib import Path
++
++shared = Path(__file__).resolve().parent.parent / "maturin_backend.py"
++if not shared.is_file():
++    raise RuntimeError("Build from the complete native_tls source tree; standalone exports are unsupported")
++spec = importlib.util.spec_from_file_location("proximax_tls_maturin", shared)
++backend = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(backend)
++
++
++def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
++    return backend.build_wheel("openai-harmony", wheel_directory, config_settings, metadata_directory)
++
++
++build_sdist = backend.unsupported
++build_editable = backend.unsupported
+--- a/openai-harmony/pyproject.toml
++++ b/openai-harmony/pyproject.toml
+@@ -1,6 +1,7 @@
+ [build-system]
+-requires = ["maturin>=1.8,<2.0"]
+-build-backend = "maturin"
++requires = ["maturin @ https://files.pythonhosted.org/packages/0a/dc/e77f490557cb5e045a75c3d18a7965425ac576235c970dfff4d903eb2c74/maturin-1.16.0-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.musllinux_1_1_x86_64.whl#sha256=837db2f4d93d4899c3ac393fb3cc9eebf35b6002336e5d574f4a4fb6c49fe283", "cmake @ https://files.pythonhosted.org/packages/7e/d5/664ea06d01864f25d6067f09fa218404e4d588edd5e495135ac91429fecb/cmake-4.4.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=f773a0544c66370408f451acd487c2c643b0dfebb48c5d64f3638bc1bb820238"]
++build-backend = "backend"
++backend-path = ["."]
+ 
+ [project]
+ name = "openai-harmony"
+@@ -10,7 +11,7 @@
+     "Programming Language :: Python :: Implementation :: CPython",
+     "Programming Language :: Python :: Implementation :: PyPy",
+ ]
+-dynamic = ["version"]
++version = "0.0.8+proximax.tls1"
+ dependencies = ["pydantic>=2.11.7"]
+ description = "OpenAI's response format for its open-weight model series gpt-oss"
+ readme = "README.md"
+@@ -19,6 +20,9 @@
+ demo = ["uvicorn", "fastapi"]
+ 
+ [tool.maturin]
++locked = true
++frozen = true
++compatibility = "linux"
+ features = ["python-binding", "pyo3/extension-module"]
+ module-name = "openai_harmony"
+ python-source = "python"
+@@ -26,3 +30,14 @@
+ [tool.pytest.ini_options]
+ # Only collect tests from the top-level tests directory
+ testpaths = ["tests"]
++
++[tool.uv]
++cache-keys = [
++    { file = "**/*" },
++    { file = "../sources.json" },
++    { file = "../toolchain.json" },
++    { file = "../prepare.py" },
++    { file = "../verify.py" },
++    { file = "../maturin_backend.py" },
++    { env = "PRIME_NATIVE_TLS_PROFILE" },
++]
+--- a/outlines-core/.gitignore
++++ b/outlines-core/.gitignore
+@@ -21,3 +21,6 @@
+ logs
+ rust-coverage
+ target
++
++# This source build requires the reviewed immutable Cargo lock.
++!Cargo.lock
+--- a/outlines-core/Cargo.lock
++++ b/outlines-core/Cargo.lock
+@@ -45,9 +45,9 @@
+ 
+ [[package]]
+ name = "aws-lc-rs"
+-version = "1.15.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6a88aab2464f1f25453baa7a07c84c5b7684e274054ba06817f382357f77a288"
++version = "1.18.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ce2b2dcc879c3bae0d371e77c99f2238400ef24ec001394befa67b6e543add9e"
+ dependencies = [
+  "aws-lc-sys",
+  "zeroize",
+@@ -55,14 +55,15 @@
+ 
+ [[package]]
+ name = "aws-lc-sys"
+-version = "0.35.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b45afffdee1e7c9126814751f88dddc747f41d91da16c9551a0f1e8a11e788a1"
++version = "0.44.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f09fae7be8bb3174e05c6afdb34199e6dc0c7c04ba9fa237b1967adfbde27483"
+ dependencies = [
+  "cc",
+  "cmake",
+  "dunce",
+  "fs_extra",
++ "pkg-config",
+ ]
+ 
+ [[package]]
+@@ -592,7 +593,7 @@
+  "tokio",
+  "tokio-rustls",
+  "tower-service",
+- "webpki-roots 1.0.5",
++ "webpki-roots 1.0.11",
+ ]
+ 
+ [[package]]
+@@ -976,7 +977,7 @@
+ 
+ [[package]]
+ name = "outlines-core"
+-version = "0.2.14"
++version = "0.2.14+proximax.tls1"
+ dependencies = [
+  "bincode",
+  "hf-hub",
+@@ -1364,7 +1365,7 @@
+  "wasm-bindgen-futures",
+  "wasm-streams",
+  "web-sys",
+- "webpki-roots 1.0.5",
++ "webpki-roots 1.0.11",
+ ]
+ 
+ [[package]]
+@@ -1415,9 +1416,9 @@
+ 
+ [[package]]
+ name = "rustls-webpki"
+-version = "0.103.8"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2ffdfa2f5286e2247234e03f680868ac2815974dc39e00ea15adc445d0aafe52"
++version = "0.103.16"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
+ dependencies = [
+  "aws-lc-rs",
+  "ring",
+@@ -2049,14 +2050,14 @@
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+ dependencies = [
+- "webpki-roots 1.0.5",
++ "webpki-roots 1.0.11",
+ ]
+ 
+ [[package]]
+ name = "webpki-roots"
+-version = "1.0.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "12bed680863276c63889429bfd6cab3b99943659923822de1c8a39c49e4d722c"
++version = "1.0.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f5f280bbb2b287bc8e7de7e3852945a0ff50d1bbcb5ed42b6c7a568c546df171"
+ dependencies = [
+  "rustls-pki-types",
+ ]
+--- a/outlines-core/Cargo.toml
++++ b/outlines-core/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "outlines-core"
+-version = "0.2.14"
++version = "0.2.14+proximax.tls1"
+ edition = "2021"
+ description = "Structured Generation"
+ license = "Apache-2.0"
+--- a/outlines-core/PKG-INFO
++++ b/outlines-core/PKG-INFO
+@@ -1,251 +0,0 @@
+-Metadata-Version: 2.4
+-Name: outlines_core
+-Version: 0.2.14
+-Classifier: Development Status :: 5 - Production/Stable
+-Classifier: Intended Audience :: Developers
+-Classifier: Intended Audience :: Information Technology
+-Classifier: Intended Audience :: Science/Research
+-Classifier: Operating System :: OS Independent
+-Classifier: Programming Language :: Python :: 3
+-Classifier: Topic :: Scientific/Engineering :: Artificial Intelligence
+-Requires-Dist: pre-commit ; extra == 'test'
+-Requires-Dist: pydantic ; extra == 'test'
+-Requires-Dist: pytest ; extra == 'test'
+-Requires-Dist: pytest-benchmark ; extra == 'test'
+-Requires-Dist: pytest-cov ; extra == 'test'
+-Requires-Dist: pytest-mock ; extra == 'test'
+-Requires-Dist: coverage[toml]>=5.1 ; extra == 'test'
+-Requires-Dist: diff-cover ; extra == 'test'
+-Requires-Dist: numpy ; extra == 'test'
+-Requires-Dist: torch ; extra == 'test'
+-Requires-Dist: numba ; extra == 'test'
+-Requires-Dist: scipy ; extra == 'test'
+-Requires-Dist: asv ; extra == 'test'
+-Requires-Dist: psutil ; extra == 'test'
+-Requires-Dist: maturin[patchelf] ; extra == 'test'
+-Provides-Extra: test
+-License-File: LICENSE
+-Summary: Structured Text Generation in Rust
+-Keywords: machine learning,deep learning,language models,structured generation
+-Author: Outlines Developers
+-License: Apache-2.0
+-Requires-Python: >=3.8
+-Description-Content-Type: text/markdown
+-Project-URL: documentation, https://dottxt-ai.github.io/outlines-core/
+-Project-URL: homepage, https://github.com/dottxt-ai/outlines-core
+-Project-URL: repository, https://github.com/dottxt-ai/outlines-core
+-
+-<div align="center" style="margin-bottom: 1em;">
+-
+-<img src="./docs/assets/images/logo.png" alt="Outlines-core Logo" width=500></img>
+-
+-[![Latest Version]][crates.io] [![License]][github] ![MSRV][version]
+-
+-[Latest Version]: https://img.shields.io/crates/v/outlines-core.svg
+-[crates.io]: https://crates.io/crates/outlines-core
+-[License]: https://img.shields.io/github/license/dottxt-ai/outlines-core.svg?color=blue&cachedrop
+-[github]: https://github.com/dottxt-ai/outlines-core/blob/main/LICENSE
+-[MSRV]: MSRV
+-[version]: https://img.shields.io/crates/msrv/outlines-core.svg?label=msrv&color=lightgrayy
+-
+-*Structured generation (in Rust).*
+-
+-</div>
+-
+-## Outlines-core
+-
+-This package provides the core functionality for structured generation, formerly implemented in [Outlines][outlines],
+-with a focus on performance and portability, it offers a convenient way to:
+-
+-- build regular expressions from JSON schemas
+-
+-- construct an `Index` object by combining a `Vocabulary` and regular expression to efficiently map tokens from a given vocabulary to state transitions in a finite-state automation
+-
+-### Example
+-
+-Basic example of how it all fits together.
+-
+-```rust
+-use outlines_core::prelude::*;
+-
+-// Define a JSON schema
+-let schema = r#"{
+-    "type": "object",
+-    "properties": {
+-        "name": { "type": "string" },
+-        "age": { "type": "integer" }
+-    },
+-    "required": ["name", "age"]
+-}"#;
+-
+-// Generate a regular expression from it
+-let regex = json_schema::regex_from_str(&schema, None)?;
+-
+-// Create `Vocabulary` from pretrained large language model (but manually is also possible)
+-let vocabulary = Vocabulary::from_pretrained("openai-community/gpt2", None)?;
+-
+-// Create new `Index` from regex and a given `Vocabulary`
+-let index = Index::new(&regex, &vocabulary)?;
+-
+-let initial_state = index.initial_state();
+-let allowed_tokens = index.allowed_tokens(&initial_state).expect("Some allowed token ids");
+-let token_id = allowed_tokens.first().expect("First token id");
+-let next_state = index.next_state(&initial_state, token_id);
+-let final_states = index.final_states();
+-```
+-
+-### Vocabulary
+-
+-You can create a `Vocabulary` in three ways:
+-
+-1. **`Vocabulary::from_pretrained(model, parameters)`** - Loads from a pretrained model (as in the example above)
+-
+-2. **Manual creation** - You can create a vocabulary from token mappings:
+-
+-    1. **`Vocabulary::new(eos_token_id)`** - Creates an empty vocabulary, then add tokens with `try_insert()`:
+-
+-        ```rust
+-        let mut vocabulary = Vocabulary::new(50256);
+-        vocabulary.try_insert("hello", 0)?;
+-        vocabulary.try_insert(vec![32], 1)?;
+-        ```
+-
+-    2. **`Vocabulary::try_from((eos_token_id, tokens))`** - Creates a vocabulary by directly providing the token mappings.
+-
+-        - It can be done either with the tokens as strings:
+-
+-            ```rust
+-            use rustc_hash::FxHashMap as HashMap;
+-
+-            let eos_token_id: u32 = 50256;
+-            let mut tokens: HashMap<String, Vec<u32>> = HashMap::default();
+-            tokens.insert("hello".to_string(), vec![0]);
+-            tokens.insert("world".to_string(), vec![1]);
+-
+-            let vocabulary = Vocabulary::try_from((eos_token_id, tokens))?;
+-            ```
+-
+-        - Or with the tokens as byte vector keys:
+-
+-            ```rust
+-            use rustc_hash::FxHashMap as HashMap;
+-
+-            let eos_token_id: u32 = 50256;
+-            let mut tokens: HashMap<Vec<u8>, Vec<u32>> = HashMap::default();
+-            tokens.insert(b"hello".to_vec(), vec![0]);
+-            tokens.insert(b"world".to_vec(), vec![1]);
+-
+-            let vocabulary = Vocabulary::try_from((eos_token_id, tokens))?;
+-            ```
+-
+-**Important**: When creating a `Vocabulary` manually from tokenizer data, ensure tokens are converted to their string representations to replace special tokens that wouldn't be recognized by the DFA.
+-
+-## Python Bindings
+-
+-Additionally, project provides interfaces to integrate the crate's functionality with Python.
+-
+-``` python
+-import json
+-
+-from outlines_core.json_schema import build_regex_from_schema
+-from outlines_core.guide import Guide, Index, Vocabulary
+-
+-schema =  {
+-  "title": "Foo",
+-  "type": "object",
+-  "properties": {"date": {"type": "string", "format": "date"}}
+-}
+-regex = build_regex_from_schema(json.dumps(schema))
+-
+-vocabulary = Vocabulary.from_pretrained("openai-community/gpt2")
+-index = Index(regex, vocabulary)
+-guide = Guide(index)
+-
+-# Get current state of the Guide:
+-current_state = guide.get_state()
+-
+-# Get allowed tokens for the current state of the Guide:
+-allowed_tokens = guide.get_tokens()
+-
+-# Advance Guide to the next state via some token_id and return allowed tokens for that new state:
+-next_allowed_tokens = guide.advance(allowed_tokens[-1])
+-
+-# To check if Guide is finished:
+-guide.is_finished()
+-
+-# If it's finished then this assertion holds:
+-assert guide.get_tokens() == [vocabulary.get_eos_token_id()]
+-```
+-
+-## How to contribute?
+-
+-### Setup
+-
+-Fork the repository on GitHub and clone the fork locally:
+-
+-```bash
+-git clone git@github.com/YourUserName/outlines-core.git
+-cd outlines-core
+-```
+-
+-Create a new virtual environment and install the dependencies in editable mode:
+-
+-``` bash
+-python -m venv .venv
+-source .venv/bin/activate
+-pip install -e ".[test]"
+-pre-commit install
+-```
+-
+-### Before pushing your code
+-
+-If working with Python bindings don't forget to build Rust extension before testing, for example, in debug mode:
+-
+-```bash
+-make build-extension-debug
+-```
+-
+-Run Python tests:
+-
+-``` bash
+-pytest
+-```
+-
+-Run Rust tests:
+-
+-``` bash
+-cargo test
+-```
+-
+-Or alternatively using Makefile for both:
+-
+-``` bash
+-make test
+-```
+-
+-Finally, run the code style checks:
+-
+-``` bash
+-pre-commit run --all-files
+-```
+-
+-Or using Makefile:
+-
+-``` bash
+-make pcc
+-```
+-
+-If necessary you can run benchmarks locally:
+-
+-``` bash
+-make pybench
+-```
+-
+-## Join us
+-
+-- 💡 **Have an idea?** Come chat with us on [Discord][discord]
+--  **Found a bug?** Open an [issue](https://github.com/dottxt-ai/outlines-core/issues)
+-
+-[outlines]: https://github.com/dottxt-ai/outlines
+-[discord]: https://discord.gg/R9DSu34mGd
+-
+--- a/outlines-core/backend.py
++++ b/outlines-core/backend.py
+@@ -0,0 +1,19 @@
++"""Local-only profile gate; actual wheel building remains official Maturin."""
++
++import importlib.util
++from pathlib import Path
++
++shared = Path(__file__).resolve().parent.parent / "maturin_backend.py"
++if not shared.is_file():
++    raise RuntimeError("Build from the complete native_tls source tree; standalone exports are unsupported")
++spec = importlib.util.spec_from_file_location("proximax_tls_maturin", shared)
++backend = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(backend)
++
++
++def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
++    return backend.build_wheel("outlines-core", wheel_directory, config_settings, metadata_directory)
++
++
++build_sdist = backend.unsupported
++build_editable = backend.unsupported
+--- a/outlines-core/pyproject.toml
++++ b/outlines-core/pyproject.toml
+@@ -1,6 +1,7 @@
+ [build-system]
+-requires = ["maturin>=1.0,<2.0"]
+-build-backend = "maturin"
++requires = ["maturin @ https://files.pythonhosted.org/packages/0a/dc/e77f490557cb5e045a75c3d18a7965425ac576235c970dfff4d903eb2c74/maturin-1.16.0-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.musllinux_1_1_x86_64.whl#sha256=837db2f4d93d4899c3ac393fb3cc9eebf35b6002336e5d574f4a4fb6c49fe283", "cmake @ https://files.pythonhosted.org/packages/7e/d5/664ea06d01864f25d6067f09fa218404e4d588edd5e495135ac91429fecb/cmake-4.4.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=f773a0544c66370408f451acd487c2c643b0dfebb48c5d64f3638bc1bb820238"]
++build-backend = "backend"
++backend-path = ["."]
+ 
+ [project]
+ name = "outlines_core"
+@@ -23,7 +24,7 @@
+     "Programming Language :: Python :: 3",
+     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+ ]
+-dynamic = ["version"]
++version = "0.2.14+proximax.tls1"
+ 
+ [project.optional-dependencies]
+ test = [
+@@ -90,4 +91,18 @@
+ diff_range_notation = ".."
+ 
+ [tool.maturin]
++locked = true
++frozen = true
++compatibility = "linux"
+ features = ["python-bindings"]
++
++[tool.uv]
++cache-keys = [
++    { file = "**/*" },
++    { file = "../sources.json" },
++    { file = "../toolchain.json" },
++    { file = "../prepare.py" },
++    { file = "../verify.py" },
++    { file = "../maturin_backend.py" },
++    { env = "PRIME_NATIVE_TLS_PROFILE" },
++]
+--- a/outlines-core/rust-toolchain
++++ b/outlines-core/rust-toolchain
+@@ -1 +1 @@
+-stable
++1.99.1
+--- a/tensorboard-data-server/Cargo.lock
++++ b/tensorboard-data-server/Cargo.lock
+@@ -573,7 +573,7 @@
+  "http",
+  "hyper",
+  "rustls 0.20.6",
+- "rustls-native-certs",
++ "rustls-native-certs 0.6.2",
+  "tokio",
+  "tokio-rustls 0.23.4",
+ ]
+@@ -1133,7 +1133,7 @@
+  "wasm-bindgen",
+  "wasm-bindgen-futures",
+  "web-sys",
+- "webpki-roots",
++ "rustls-native-certs 0.5.0",
+  "winreg",
+ ]
+ 
+@@ -1154,7 +1154,7 @@
+ 
+ [[package]]
+ name = "rustboard"
+-version = "0.7.2"
++version = "0.7.2+proximax.tls1"
+ dependencies = [
+  "async-stream",
+  "async-trait",
+@@ -1214,6 +1214,18 @@
+ 
+ [[package]]
+ name = "rustls-native-certs"
++version = "0.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5a07b7c1885bd8ed3831c289b7870b13ef46fe0e856d288c30d9cc17d75a2092"
++dependencies = [
++ "openssl-probe",
++ "rustls 0.19.0",
++ "schannel",
++ "security-framework",
++]
++
++[[package]]
++name = "rustls-native-certs"
+ version = "0.6.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "0167bac7a9f490495f3c33013e7722b53cb087ecbe082fb0c6387c96f634ea50"
+@@ -1918,15 +1930,6 @@
+ ]
+ 
+ [[package]]
+-name = "webpki-roots"
+-version = "0.21.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "aabe153544e473b775453675851ecc86863d2a81d786d741f6b76778f2a48940"
+-dependencies = [
+- "webpki 0.21.4",
+-]
+-
+-[[package]]
+ name = "which"
+ version = "4.3.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+--- a/tensorboard-data-server/Cargo.toml
++++ b/tensorboard-data-server/Cargo.toml
+@@ -15,7 +15,7 @@
+ 
+ [package]
+ name = "rustboard"
+-version = "0.7.2"
++version = "0.7.2+proximax.tls1"
+ authors = ["The TensorFlow Authors <tensorboard-gardener@google.com>"]
+ # Keep in sync with `edition` in rustfmt.toml.
+ edition = "2018"
+@@ -41,7 +41,7 @@
+ rand = "0.7.3"
+ rand_chacha = "0.2.2"
+ rayon = "1.5.0"
+-reqwest = { version = "0.11.0", features = ["blocking", "json", "rustls-tls"], default-features = false }
++reqwest = { version = "0.11.0", features = ["blocking", "json", "rustls-tls-native-roots"], default-features = false }
+ serde = { version = "1.0", features = ["derive"] }
+ serde_json = "1.0.59"
+ thiserror = "1.0.21"
+--- a/tensorboard-data-server/LICENSE
++++ b/tensorboard-data-server/LICENSE
+@@ -0,0 +1,203 @@
++Copyright 2017 The TensorFlow Authors.  All rights reserved.
++
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright 2017, The TensorFlow Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+--- a/tensorboard-data-server/backend.py
++++ b/tensorboard-data-server/backend.py
+@@ -0,0 +1,63 @@
++"""Thin PEP 517 adapter for TensorBoard's unchanged official wheel builder."""
++
++import importlib.util
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++if not (HERE.parent / "sources.json").is_file():
++    raise RuntimeError("Build from the complete native_tls source tree; standalone exports are unsupported")
++
++
++def load(name):
++    spec = importlib.util.spec_from_file_location(name, HERE.parent / f"{name}.py")
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
++    if config_settings:
++        raise RuntimeError("This provisional profile does not accept build overrides")
++    prepare = load("prepare")
++    target = prepare.check_build()
++    subprocess.run(
++        [str(target / "rust/bin/cargo"), "build", "--release", "--frozen", "--bin", "rustboard"], cwd=HERE, check=True
++    )
++    # Use a fresh output directory: never select a stale wheel from a prior build.
++    with tempfile.TemporaryDirectory(dir=target / "tmp") as temporary:
++        subprocess.run(
++            [
++                sys.executable,
++                str(HERE / "pip_package/build.py"),
++                "--server-binary",
++                str(target / "target/release/rustboard"),
++                "--out-dir",
++                temporary,
++                "--platform",
++                "linux",
++                "--cpu",
++                "x86_64",
++            ],
++            cwd=HERE,
++            check=True,
++        )
++        wheels = list(Path(temporary).glob("*.whl"))
++        prepare.require(len(wheels) == 1, "TensorBoard's official builder did not emit exactly one wheel")
++        name = load("verify").check_wheel("tensorboard-data-server", wheels[0])
++        prepare.verify_sources()
++        destination = Path(wheel_directory) / name
++        destination.write_bytes(wheels[0].read_bytes())
++        return name
++
++
++def unsupported(*args, **kwargs):
++    raise RuntimeError(
++        "Only noneditable wheel builds from the complete native_tls tree are supported; no sdists or standalone exports"
++    )
++
++
++build_sdist = unsupported
++build_editable = unsupported
+--- a/tensorboard-data-server/lib.rs
++++ b/tensorboard-data-server/lib.rs
+@@ -19,7 +19,7 @@
+ 
+ /// Package version. Keep in sync with `Cargo.toml`. We don't use `env!("CARGO_PKG_VERSION")`
+ /// because of <https://github.com/bazelbuild/rules_rust/issues/573>.
+-pub(crate) const VERSION: &str = "0.7.2";
++pub(crate) const VERSION: &str = "0.7.2+proximax.tls1";
+ 
+ pub mod blob_key;
+ pub mod cli;
+--- a/tensorboard-data-server/pip_package/tensorboard_data_server/__init__.py
++++ b/tensorboard-data-server/pip_package/tensorboard_data_server/__init__.py
+@@ -19,7 +19,7 @@
+ 
+ # Version of this Python package. This may differ from the versions of
+ # both TensorBoard and the data server.
+-__version__ = "0.7.2"
++__version__ = "0.7.2+proximax.tls1"
+ 
+ 
+ def server_binary():
+--- a/tensorboard-data-server/pyproject.toml
++++ b/tensorboard-data-server/pyproject.toml
+@@ -0,0 +1,22 @@
++[build-system]
++requires = ["setuptools @ https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl#sha256=ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2", "wheel @ https://files.pythonhosted.org/packages/2e/29/69cfbb602cd91690c55d38ba9fe53e6a7e76a6fa647bf38f19c138d25449/wheel-0.48.0-py3-none-any.whl#sha256=3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab", "packaging @ https://files.pythonhosted.org/packages/63/34/ba1c580383c9eada3711951fef0795c80b829a078d72188184bcab9dd527/packaging-26.3-py3-none-any.whl#sha256=d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c", "cmake @ https://files.pythonhosted.org/packages/7e/d5/664ea06d01864f25d6067f09fa218404e4d588edd5e495135ac91429fecb/cmake-4.4.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=f773a0544c66370408f451acd487c2c643b0dfebb48c5d64f3638bc1bb820238"]
++build-backend = "backend"
++backend-path = ["."]
++
++[project]
++name = "tensorboard-data-server"
++version = "0.7.2+proximax.tls1"
++requires-python = ">=3.7"
++dependencies = []
++license = "Apache-2.0"
++
++[tool.uv]
++cache-keys = [
++    { file = "**/*" },
++    { file = "../sources.json" },
++    { file = "../toolchain.json" },
++    { file = "../prepare.py" },
++    { file = "../verify.py" },
++    { file = "../maturin_backend.py" },
++    { env = "PRIME_NATIVE_TLS_PROFILE" },
++]

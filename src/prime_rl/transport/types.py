@@ -1,3 +1,5 @@
+from math import isfinite
+
 import msgspec
 
 
@@ -18,6 +20,43 @@ class RoutedExperts(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tru
     dtype: str
 
 
+class CreditSpan(msgspec.Struct, array_like=True, gc=False):
+    """A physical turn's ownership interval [start, end) on the logical token axis."""
+
+    start: int
+    end: int
+    id: str
+
+
+class PackedAuditIdentity(msgspec.Struct, array_like=True, gc=False):
+    source: str
+    shipment: str
+
+
+class SamplerHead(msgspec.Struct, array_like=True, gc=False):
+    """A contiguous run of sampled targets. Each row has K little-endian int32 IDs and FP32 logprobs."""
+
+    start: int
+    width: int
+    ids: bytes
+    logprobs: bytes
+
+    @property
+    def rows(self) -> int:
+        if self.width < 1 or not self.ids or len(self.ids) % (4 * self.width) or len(self.ids) != len(self.logprobs):
+            raise ValueError("Invalid sampler head shape or byte length")
+        return len(self.ids) // (4 * self.width)
+
+    def at(self, start: int, rows: int) -> "SamplerHead":
+        end = rows * self.width * 4
+        return SamplerHead(start, self.width, self.ids[:end], self.logprobs[:end])
+
+
+def validate_judge_loss_weight(weight: float) -> None:
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not isfinite(weight) or weight <= 0:
+        raise ValueError("judge_loss_weight must be a finite positive number")
+
+
 # Orchestrator -> Packer
 class TrainingSample(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     """A single training example — one branch of a rollout as a flat token sequence.
@@ -30,7 +69,7 @@ class TrainingSample(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tr
     token_ids: list[int]
     mask: list[bool]
     logprobs: list[float]
-    temperatures: list[float]
+    temperatures: list[float]  # Target-aligned learner temperatures, 1 for hard CE
     env_name: str
     ref_logprobs: list[float] | None = None  # reference-model logprobs (ref_kl component)
 
@@ -68,6 +107,14 @@ class TrainingSample(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tr
     # samples without live rl member tokens (the trainer raises otherwise).
     advantages: list[float] | None = None
 
+    # Comparable live-policy engine steps; -1/None means unknown, not dispatch version.
+    token_policy_versions: EncodedTensor | None = None
+
+    credit_spans: list[CreditSpan] | None = None
+    sampler_heads: list[SamplerHead] | None = None
+    replay_key: str | None = None
+    judge_loss_weight: float | None = None  # Set only on eligible judge suffixes.
+
 
 class TrainingBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     """A batch of training examples with metadata for transport."""
@@ -75,6 +122,8 @@ class TrainingBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tru
     examples: list[TrainingSample]
     step: int
     run_idx: int | None = None
+    audit_source: str | None = None
+    audit_shipment: str | None = None
 
 
 # Packer -> Trainer
@@ -87,7 +136,7 @@ class MicroBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     inference_logprobs: list[float]
     position_ids: list[int]
     sequence_lengths: list[int]
-    temperatures: list[float]  # Per-token temperatures used during generation
+    temperatures: list[float]  # Learner temperature at each target token, 1 for hard CE
     env_names: list[str]
     ref_logprobs: list[float] | None = None
     lora_num_tokens: list[int] | None = None
@@ -108,3 +157,13 @@ class MicroBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     # Packer-derived metadata used for run-local token exports.
     run_id: str | None = None
     run_step: int | None = None
+
+    # Physical input-token coordinates; shared context keeps original sampled labels.
+    token_policy_versions: EncodedTensor | None = None
+    credit_spans: list[CreditSpan] | None = None
+    audit_identity: PackedAuditIdentity | None = None
+    credit_truncated: dict[str, int] | None = None  # owned action counts removed by trainer truncation
+    sampler_heads: list[SamplerHead] | None = None
+    replay_keys: list[str | None] | None = None  # indexed by packed sequence, including padding
+    judge_loss_weights: list[float | None] | None = None  # Same sequence axis; None for actor/padding.
+    judge_shared_prefix: int = 0  # Aligned length approved by the rank-grid planner; old/unplanned rows are dense.

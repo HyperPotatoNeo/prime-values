@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Callable
 
 from prime_rl.configs.algorithm import EchoAlgoConfig
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
-from prime_rl.orchestrator.trajectories import iter_trainable_branches
+from prime_rl.orchestrator.trajectories import iter_trainable_branches, materialize_branch_sample
 from prime_rl.utils.utils import import_object
 
 if TYPE_CHECKING:
@@ -72,12 +72,21 @@ class EchoAlgorithm(GRPOAlgorithm):
         (role tags, separators, tool-response wraps) is excluded. Nodes without
         attribution (the default renderer, or relay turns with no token ids)
         fall back to weighting the whole non-sampled span."""
-        # Same branch selection as ``trace_to_samples``, so the zip with ``rollout.samples``
-        # stays aligned when fork dedup drops a branch.
-        trainable_branches = [branch for branch, _ in iter_trainable_branches(rollout)]
-        filter_masks = self._filter_masks(rollout, trainable_branches) if self.filter_fn is not None else None
-        for sample_idx, (sample, branch) in enumerate(zip(rollout.samples, trainable_branches)):
-            weights = [0.0] * len(sample.token_ids)
+        branches = list(iter_trainable_branches(rollout, include_context=True))
+        action_branches = [branch for branch, mask in branches if any(mask)]
+        action_samples = {branch.index: sample for branch, sample in zip(action_branches, rollout.samples, strict=True)}
+        filter_masks = self._filter_masks(rollout, branches, action_branches) if self.filter_fn is not None else None
+        # A shared prefix has one physical observation even when the trace forks.
+        # Branch-specific filters may retain different portions. Give each selected
+        # token to the first eligible branch rather than counting each copy.
+        claimed = {} if len(branches) > 1 else None
+        observation_samples = []
+        for branch, mask in branches:
+            sample = action_samples.get(branch.index)
+            if filter_masks is not None and branch.index not in filter_masks:
+                continue
+            keep_mask = filter_masks[branch.index] if filter_masks is not None else None
+            weights = [0.0] * len(mask)
             offset = 0
             seen_response = False
             for node in branch.nodes:
@@ -85,37 +94,58 @@ class EchoAlgorithm(GRPOAlgorithm):
                 role = node.message.role
                 if seen_response and not node.sampled and role in self.role_weights:
                     weight = self.role_weights[role]
-                    keep_mask = filter_masks[sample_idx] if filter_masks is not None else None
                     # Per-token content granularity when the renderer attributed it; otherwise
                     # the whole node span (is_content empty -> fall back to current behavior).
                     has_content = len(node.is_content) == span
+                    if claimed is not None and id(node) not in claimed:
+                        claimed[id(node)] = bytearray(span)
+                    owned = claimed[id(node)] if claimed is not None else None
                     for i in range(offset, offset + span):
                         if has_content and not node.is_content[i - offset]:
                             continue
-                        if keep_mask is None or keep_mask[i]:
-                            weights[i] = weight
-                if node.sampled:
+                        if keep_mask is not None and not keep_mask[i]:
+                            continue
+                        if owned is not None:
+                            if owned[i - offset]:
+                                continue
+                            owned[i - offset] = 1
+                        weights[i] = weight
+                if node.sampled and span:
                     seen_response = True
                 offset += span
-            if any(weights):
+            if sample is not None:
+                sample.ce_weights = weights if any(weights) else None
+            elif any(weights):
+                sample = materialize_branch_sample(
+                    branch,
+                    mask,
+                    env_name=rollout.env_name,
+                    temperatures=[1.0] * len(mask),
+                    capture_policy_versions=True,
+                )
                 sample.ce_weights = weights
+                observation_samples.append(sample)
+        rollout.observation_samples = tuple(observation_samples)
 
-    def _filter_masks(self, trace: vf.Trace, trainable_branches: list) -> list[list[bool]]:
-        """Invoke the user echo filter and validate its shape: one keep-mask
-        per trainable branch, each spanning that branch's ``token_ids``."""
+    def _filter_masks(self, trace: vf.Trace, branches: list, action_branches: list) -> dict[int, list[bool]]:
+        """Physical-branch masks can select new observation-only leaves. An older
+        action-branch filter retains exactly the target set it explicitly selected."""
         assert self.filter_fn is not None
         masks = self.filter_fn(trace)
-        if not isinstance(masks, list) or len(masks) != len(trainable_branches):
+        selected = [branch for branch, _ in branches]
+        if isinstance(masks, list) and len(masks) == len(action_branches):
+            selected = action_branches
+        if not isinstance(masks, list) or len(masks) != len(selected):
             got = len(masks) if isinstance(masks, list) else type(masks).__name__
             raise ValueError(
-                f"echo filter must return one keep-mask per trainable branch: got {got}, expected {len(trainable_branches)}"
+                f"echo filter must return one keep-mask per trainable branch: got {got}, expected {len(selected)}"
             )
-        for branch_idx, (branch, mask) in enumerate(zip(trainable_branches, masks)):
+        for branch, mask in zip(selected, masks, strict=True):
             expected = len(branch.token_ids)
             if not isinstance(mask, list) or len(mask) != expected:
                 got = len(mask) if isinstance(mask, list) else type(mask).__name__
                 raise ValueError(
-                    f"echo filter mask for branch {branch_idx} must span the branch's tokens: "
+                    f"echo filter mask for branch {branch.index} must span the branch's tokens: "
                     f"got {got}, expected {expected}"
                 )
-        return masks
+        return {branch.index: mask for branch, mask in zip(selected, masks, strict=True)}

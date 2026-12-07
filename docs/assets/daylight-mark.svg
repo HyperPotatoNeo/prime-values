@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">Proximax Daylight</title>
+  <rect width="64" height="64" rx="8" fill="#0d1117"/>
+  <g fill="none" stroke-linecap="round">
+    <path d="M7 55 C14 55 20 48 26 40 C31 33 36 27 41 27 C47 27 52 37 57 44" stroke="#dbe5ec" stroke-width="5.2"/>
+    <path d="M7 45 C14 45 20 38 26 30 C34 20 44 13 56 8" stroke="#3fb8c2" stroke-width="5.8"/>
+  </g>
+</svg>

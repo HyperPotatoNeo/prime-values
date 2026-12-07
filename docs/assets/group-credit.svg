@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 370" width="100%" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <title id="t">Mean-baseline GRPO advantages for a group of four answers</title>
+  <desc id="d">Four answers A, B, C and D receive raw rewards 1, 0, 0 and 0. The group mean is 0.25, drawn as a dashed line on the reward axis. Subtracting the same mean from every reward moves that line to zero and shifts every bar left by 0.25. The resulting advantages are plus 0.75 for A, drawn as a teal bar to the right of zero, and minus 0.25 for B, C and D, drawn as umber bars to the left of zero. The positive bar is exactly three times the length of each negative bar.</desc>
+
+  <rect x="0" y="0" width="680" height="370" fill="#f7f5ef"/>
+
+  <!-- Column headers -->
+  <text x="80" y="46" font-size="24" font-weight="600" fill="#26231f">Reward</text>
+  <text x="400" y="46" font-size="24" font-weight="600" fill="#26231f">Advantage</text>
+  <text x="400" y="72" font-size="18" fill="#5d554c">reward − mean</text>
+
+  <!-- Row labels -->
+  <g font-size="23" font-weight="700" fill="#26231f" text-anchor="middle">
+    <text x="38" y="118">A</text>
+    <text x="38" y="168">B</text>
+    <text x="38" y="218">C</text>
+    <text x="38" y="268">D</text>
+  </g>
+
+  <!-- Left panel: raw reward, 0 to 1, 200 units per reward unit, zero at x=80 -->
+  <line x1="80" y1="92" x2="80" y2="292" stroke="#26231f" stroke-width="2"/>
+  <line x1="80" y1="292" x2="280" y2="292" stroke="#26231f" stroke-width="2"/>
+  <g stroke="#26231f" stroke-width="2">
+    <line x1="80" y1="292" x2="80" y2="301"/>
+    <line x1="280" y1="292" x2="280" y2="301"/>
+  </g>
+  <line x1="130" y1="292" x2="130" y2="301" stroke="#11767c" stroke-width="2.5"/>
+
+  <!-- Mean line -->
+  <line x1="130" y1="90" x2="130" y2="292" stroke="#11767c" stroke-width="2.5" stroke-dasharray="7 6"/>
+  <text x="130" y="84" font-size="18" fill="#11767c" text-anchor="middle" font-weight="600">mean</text>
+
+  <!-- Raw bars -->
+  <rect x="80" y="100" width="200" height="30" fill="#6b6259"/>
+  <text x="290" y="123" font-size="22" fill="#26231f">1</text>
+  <g fill="#f7f5ef" stroke="#6b6259" stroke-width="2.5">
+    <circle cx="80" cy="165" r="6"/>
+    <circle cx="80" cy="215" r="6"/>
+    <circle cx="80" cy="265" r="6"/>
+  </g>
+  <g font-size="22" fill="#26231f">
+    <text x="94" y="173">0</text>
+    <text x="94" y="223">0</text>
+    <text x="94" y="273">0</text>
+  </g>
+
+  <!-- Left axis tick labels -->
+  <g font-size="19" text-anchor="middle">
+    <text x="80" y="322" fill="#5d554c">0</text>
+    <text x="130" y="322" fill="#11767c" font-weight="600">0.25</text>
+    <text x="280" y="322" fill="#5d554c">1</text>
+  </g>
+
+  <!-- Shift arrow between panels -->
+  <text x="342" y="178" font-size="22" font-weight="600" fill="#11767c" text-anchor="middle">− 0.25</text>
+  <line x1="306" y1="196" x2="370" y2="196" stroke="#11767c" stroke-width="2.5"/>
+  <path d="M368 188 L382 196 L368 204 Z" fill="#11767c"/>
+
+  <!-- Right panel: advantage, -0.25 to +0.75, same 200 units per reward unit, zero at x=450 -->
+  <line x1="400" y1="292" x2="600" y2="292" stroke="#26231f" stroke-width="2"/>
+  <g stroke="#26231f" stroke-width="2">
+    <line x1="400" y1="292" x2="400" y2="301"/>
+    <line x1="600" y1="292" x2="600" y2="301"/>
+  </g>
+  <line x1="450" y1="90" x2="450" y2="301" stroke="#11767c" stroke-width="2.5"/>
+
+  <!-- Advantage bars, lengths 150 and 50 give exact 3 to 1 -->
+  <rect x="450" y="100" width="150" height="30" fill="#11767c"/>
+  <rect x="400" y="150" width="50" height="30" fill="#8a5a3c"/>
+  <rect x="400" y="200" width="50" height="30" fill="#8a5a3c"/>
+  <rect x="400" y="250" width="50" height="30" fill="#8a5a3c"/>
+
+  <text x="610" y="123" font-size="22" font-weight="600" fill="#11767c">+0.75</text>
+  <g font-size="22" font-weight="600" fill="#8a5a3c">
+    <text x="462" y="173">−0.25</text>
+    <text x="462" y="223">−0.25</text>
+    <text x="462" y="273">−0.25</text>
+  </g>
+
+  <!-- Right axis tick labels -->
+  <g font-size="19" text-anchor="middle">
+    <text x="400" y="322" fill="#5d554c">−0.25</text>
+    <text x="450" y="322" fill="#11767c" font-weight="600">0</text>
+    <text x="600" y="322" fill="#5d554c">+0.75</text>
+  </g>
+
+  <!-- Takeaway -->
+  <text x="340" y="356" font-size="19" fill="#26231f" text-anchor="middle">The mean becomes zero and every answer shifts left by 0.25</text>
+</svg>

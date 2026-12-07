@@ -19,27 +19,98 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections import defaultdict
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.value import ClassificationValueLossConfig
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.filters import RolloutFilter, apply_filters
 from prime_rl.orchestrator.metrics import TrainRollouts
+from prime_rl.orchestrator.proof_metrics import stamp_completed_proof_group, training_reward_sources
 from prime_rl.orchestrator.trajectories import materialize_training_data
 from prime_rl.orchestrator.types import Rollout, TrainBatch
-from prime_rl.orchestrator.value_context import TokenPrefix, group_leave_one_out_prompts
+from prime_rl.orchestrator.value_context import TokenPrefix, group_leave_one_out_prompts, value_context_renderer
+from prime_rl.orchestrator.wire_compat import canonical_duel_fields
 from prime_rl.transport import TrainingSample
-from prime_rl.utils.async_utils import safe_cancel_all
+from prime_rl.utils.async_utils import cancel_scoring_tasks, wait_for_scoring
 from prime_rl.utils.logger import get_logger
+from prime_rl.value.trajectory import snapshot_value_trajectory
 from prime_rl.value.transport import ValueRolloutPublisher
 from prime_rl.value.types import ValueTrainingRollout, ValueTrainingSample
 
 if TYPE_CHECKING:
     from renderers.base import Renderer
 
+    from prime_rl.duel.credit_audit import DuelCreditAudit
+
+
+class PendingReplay:
+    """Replay records owned by this orchestrator until their batch reaches the sender."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        # The dispatcher registers groups before issuing requests. Keep the exact decision
+        # across interrupted settlement so shutdown can safely repeat the same publication.
+        self.groups: dict[uuid.UUID, list[str]] = {}
+        self.unshipped: set[str] = set()
+
+    async def settle(self, group: uuid.UUID, keep: list[str]) -> None:
+        from prime_rl.utils.replay_files import settle_group
+
+        self.groups[group] = keep
+        await asyncio.to_thread(settle_group, self.directory, group, keep)
+        self.unshipped.update(keep)
+        del self.groups[group]
+
+    async def retire(self, keys: list[str]) -> None:
+        from prime_rl.utils.replay_files import retire_records
+
+        if keys:
+            await asyncio.to_thread(retire_records, self.directory, keys)
+            self.unshipped.difference_update(keys)
+
+    def close(self) -> None:
+        from prime_rl.utils.replay_files import retire_records, settle_group
+
+        # Dispatcher has stopped. Queued, cancelled and incomplete groups can no longer
+        # ship. Other orchestrators and previously published batches have different owners.
+        for group, keep in self.groups.items():
+            settle_group(self.directory, group, keep)
+            self.unshipped.update(keep)
+        self.groups.clear()
+        retire_records(self.directory, self.unshipped)
+        self.unshipped.clear()
+
+
+def _shared_judge(rollout) -> bool:
+    return getattr(rollout, "info", {}).get("prime_rl_duel_rl", {}).get("version") == 3
+
+
+def _retained_samples(rollout):
+    drops = getattr(rollout, "duel_stream_drops", None)
+    if not drops:
+        return rollout.samples
+    return [s for s in rollout.samples if ("judge" if s.judge_loss_weight is not None else "actor") not in drops]
+
+
+def _batch_tokens(rollout):
+    if _shared_judge(rollout) or getattr(rollout, "duel_actor_positions", None) is not None:
+        return sum(len(s.token_ids) for s in _retained_samples(rollout))
+    return rollout.num_total_tokens
+
+
+def replay_keys(samples: list[TrainingSample]) -> list[str]:
+    return [sample.replay_key for sample in samples if sample.replay_key is not None]
+
 
 class TrainSink:
     """Three-level train sink. Constructed once, fed via ``add(rollout)``."""
+
+    credit_audit: DuelCreditAudit | None = None
+    replay: PendingReplay | None = None
 
     def __init__(
         self,
@@ -54,10 +125,15 @@ class TrainSink:
         pre_filters: list[RolloutFilter],
         post_filters: list[RolloutFilter],
         value_publisher: ValueRolloutPublisher | None = None,
+        credit_audit: DuelCreditAudit | None = None,
     ) -> None:
         assert (batch_size is None) != (token_batch_size is None), (
             "Exactly one of batch_size / token_batch_size must be set"
         )
+        self.credit_audit = credit_audit
+        if config.sampler_replay_directory is not None:
+            self.replay = PendingReplay(config.sampler_replay_directory)
+        self.value_config = config.value_function
         self.tokenizer = tokenizer
         self.renderer = renderer
         self.train_envs = train_envs
@@ -71,6 +147,7 @@ class TrainSink:
         self.post_filters = post_filters
         self._value_publisher = value_publisher
         self._value_seq_len: int | None = None
+        self._value_loss = config.value_function.loss if config.value_function is not None else None
         self._value_privileged_context = (
             config.value_function.privileged_context if config.value_function is not None else "task"
         )
@@ -84,7 +161,7 @@ class TrainSink:
         # isn't unique — the same task can be re-sampled while an
         # earlier group is still in flight
         self.pending_rollouts: TrainRollouts = TrainRollouts()
-        self.pending_groups: dict[uuid.UUID, list[Rollout]] = defaultdict(list)
+        self.pending_groups: dict[tuple[str, uuid.UUID], list[Rollout]] = defaultdict(list)
         self.pending_batch: list[Rollout] = []
         # Running token total of ``pending_batch`` (token-batched runs), kept in
         # sync on append/pop so the readiness check never re-walks the uncached
@@ -145,10 +222,11 @@ class TrainSink:
         await self.process_rollout(rollout)
         env_name = rollout.env_name
         self.pending_rollouts.append(rollout)
-        self.pending_groups[rollout.group_id].append(rollout)
+        group_key = (env_name, rollout.group_id)
+        self.pending_groups[group_key].append(rollout)
         group_completed = False
-        if len(self.pending_groups[rollout.group_id]) >= self.group_size_for(env_name):
-            await self.process_group(rollout.group_id)
+        if len(self.pending_groups[group_key]) >= self.group_size_for(env_name):
+            await self.process_group(group_key)
             group_completed = True
         ready = (
             len(self.pending_batch) >= self.batch_size
@@ -156,7 +234,12 @@ class TrainSink:
             else self.pending_tokens >= (self.token_batch_size or 0)
         )
         if ready:
-            return self.process_batch()
+            if self.replay is None:
+                return self.process_batch()
+            discarded = []
+            batch = self.process_batch(discarded)
+            await self.replay.retire(discarded)
+            return batch
         if group_completed:
             settled = self._pop_settled_rollouts(minimum=self._empty_batch_rollout_limit)
             if settled:
@@ -191,22 +274,46 @@ class TrainSink:
         message graph. Training is renderer-only across all modes (RL/OPD student, SFT teacher),
         so every node already carries its tokens. Errored rollouts are dropped at the group
         level, so skip them here."""
-        if rollout.has_error:
+        if rollout.has_error or not rollout.trainable:
             return
-        algorithm = self.train_envs.get(rollout.env_name).algorithm
+        env = self.train_envs.get(rollout.env_name)
+        algorithm = env.algorithm
+        info = canonical_duel_fields(getattr(rollout, "info", {}))
+        if ("prime_rl_duel_rl" in info) != (getattr(getattr(algorithm, "config", None), "type", None) == "duel_rl"):
+            raise ValueError("duel_rl trajectories require duel_rl and its explicit role contract")
+        config = getattr(algorithm, "config", None)
         value_enabled = algorithm.value_evaluator is not None
-        task_prompt = getattr(rollout.task, "value_function_prompt", None) if value_enabled else None
+        if getattr(config, "trainable_turns", None) is not None:
+            from prime_rl.duel.trajectory import select_training_turns
+
+            select_training_turns(rollout, config.trainable_turns, value_enabled=value_enabled)
+        if "prime_rl_reward" in info and not (
+            getattr(config, "type", None) in ("grpo", "max_rl")
+            and getattr(config, "require_resolved_reward", False) is True
+        ):
+            raise ValueError("prime_rl_reward trajectories require GRPO or MaxRL with require_resolved_reward=true")
+        if value_enabled and _shared_judge(rollout):
+            raise ValueError("shared-policy judge episodes require the actor group baseline")
+        task_prompt = getattr(rollout.task.data, "value_function_prompt", None) if value_enabled else None
         if value_enabled and self._value_privileged_context == "group_leave_one_out" and task_prompt is not None:
             raise ValueError(
                 "task value_function_prompt cannot be combined with "
                 "value_function.privileged_context='group_leave_one_out' "
-                f"(env={rollout.env_name!r}, task={rollout.task.idx})"
+                f"(env={rollout.env_name!r}, task={rollout.task.data.idx})"
             )
+        options = getattr(env, "sampling_args", {}).get("extra_body", {}).get("extra_args") or {}
         materialization = await asyncio.to_thread(
             materialize_training_data,
             rollout,
             env_name=rollout.env_name,
             mm_token_type_ids_mapping=self.mm_token_type_ids_mapping,
+            action_loss_type=algorithm.action_loss_type,
+            capture_sampled_masks=value_enabled,
+            capture_policy_versions=env.sampler.samples_from_live_policy,
+            capture_layout=self.credit_audit is not None
+            or (value_enabled and getattr(algorithm, "requires_value_layout", False)),
+            score_centering_top_k=options.get("score_centering_top_k"),
+            sampler_replay=options.get("sampler_replay", False),
         )
         samples = materialization.samples
         value_prefix = self._build_value_prefix(
@@ -218,6 +325,17 @@ class TrainSink:
         rollout.samples = samples
         rollout.training_layout = materialization.layout
         rollout.value_prefix = value_prefix
+        if value_enabled:
+            rollout.value_trajectory = snapshot_value_trajectory(
+                samples,
+                sampled_masks=materialization.sampled_masks,
+                layout=materialization.layout,
+                reward=float(rollout.reward),
+                prefix=value_prefix,
+                env_name=rollout.env_name,
+                group_id=str(rollout.group_id),
+                policy_version=rollout.policy_version,
+            )
         # Arrival phase: rollout-local scoring (raw reward, echo observation
         # weighting, opd/opsd reference logprobs) runs as soon as the rollout is
         # tokenized — before its group is complete.
@@ -226,29 +344,65 @@ class TrainSink:
             name=f"score-{rollout.env_name}-{rollout.group_id}",
         )
 
-    async def process_group(self, group_id: uuid.UUID) -> None:
+    async def process_group(self, group_key: tuple[str, uuid.UUID]) -> None:
+        if self.replay is None:
+            await self._finalize_group(group_key, None)
+            return
+        keep = []
+        await self._finalize_group(group_key, keep)
+        await self.replay.settle(group_key[1], keep)
+
+    async def _finalize_group(self, group_key: tuple[str, uuid.UUID], keep: list[str] | None) -> None:
         """Finalize one group: remove unusable rollouts, enforce the algorithm's
         minimum cohort, assign credit, queue critic data, and run pre-filters."""
-        group = self.pending_groups.pop(group_id, [])
+        group = self.pending_groups.pop(group_key, [])
         if not group:
             return
+        stamp_completed_proof_group(group)
         env_name = group[0].env_name
-        task_idx = group[0].task.idx
+        task_idx = group[0].task.data.idx
         num_errored = sum(r.has_error for r in group)
-        num_without_samples = sum(not r.has_error and not r.samples for r in group)
-        survivors = [r for r in group if not r.has_error and r.samples]
-        scoring_tasks = [self.scoring_tasks.pop(id(rollout), None) for rollout in group]
-        await asyncio.gather(*(task for task in scoring_tasks if task is not None))
+        # A real game ending before a selected turn is still an observed group member.
+        survivors = [
+            r for r in group if not r.has_error and (r.samples or getattr(r, "duel_actor_positions", None) == ())
+        ]
+        num_without_samples = len(group) - len(survivors) - num_errored
+        if self.credit_audit is not None:
+            for r in group:
+                if r.has_error or (not r.samples and getattr(r, "duel_actor_positions", None) != ()):
+                    self.credit_audit.drop_unmaterialized(r)
+        scoring_tasks = [self.scoring_tasks[id(rollout)] for rollout in group if id(rollout) in self.scoring_tasks]
+        await wait_for_scoring(scoring_tasks)
+        # On failure the original error reaches the supervisor immediately. Keep
+        # its siblings owned until the supervisor's bounded teardown joins them.
+        for rollout in group:
+            self.scoring_tasks.pop(id(rollout), None)
 
         # Group-scoring envs: any unusable rollout makes survivors' rewards
         # unsafe because their rewards were computed relative to the full group.
         env = self.train_envs.get(env_name)
-        if (num_errored > 0 or num_without_samples > 0) and env.requires_group_scoring:
+        source_outcomes = (
+            self.credit_audit.group_outcomes(group_key[1], survivors, env.algorithm.config)
+            if self.credit_audit is not None
+            else None
+        )
+        shared_judge = bool(survivors) and all(_shared_judge(r) for r in survivors)
+        partial = (num_errored > 0 or num_without_samples > 0) and env.requires_group_scoring
+        if shared_judge and (partial or len(survivors) < env.algorithm.minimum_group_size):
+            # A missing outer peer invalidates relative actor grades in a group-scored task.
+            # Same-prefix judge siblings all belong to this one surviving opening.
+            reason = "partial_group_score" if partial else "insufficient_siblings"
+            for rollout in survivors:
+                rollout.duel_stream_drops["actor"] = reason
+        if partial and not shared_judge:
             get_logger().debug(
                 f"Finished group | env={env_name} task_idx={task_idx} | "
                 f"rollouts={len(group)} (errored={num_errored}, no_samples={num_without_samples}) | "
                 "dropped: group-scored partial"
             )
+            if self.credit_audit is not None:
+                for r in survivors:
+                    self.credit_audit.drop(r, "partial_group_score")
             return
         if not survivors:
             get_logger().debug(
@@ -273,40 +427,51 @@ class TrainSink:
                     f"rollouts={len(group)} (survivors={len(survivors)}, required={expected}) | "
                     "dropped: privileged context requires the complete group"
                 )
+                if self.credit_audit is not None:
+                    for r in survivors:
+                        self.credit_audit.drop(r, "partial_value_context")
                 return
-        if len(survivors) < env.algorithm.minimum_group_size:
+        if not shared_judge and len(survivors) < env.algorithm.minimum_group_size:
             get_logger().debug(
                 f"Finished group | env={env_name} task_idx={task_idx} | "
                 f"rollouts={len(group)} (survivors={len(survivors)}, "
                 f"required={env.algorithm.minimum_group_size}) | dropped: insufficient siblings"
             )
+            if self.credit_audit is not None:
+                for r in survivors:
+                    self.credit_audit.drop(r, "insufficient_siblings")
             return
 
+        # The algorithm resolves credit eligibility before requesting any peer
+        # prompts. Every survivor remains available as another recipient's peer.
         if group_value_context:
-            prefixes = await asyncio.to_thread(self._build_group_value_prefixes, survivors)
-            for rollout, prefix in zip(survivors, prefixes, strict=True):
-                rollout.value_prefix = prefix
-
-        # Advantages + per-sample wire stamping (advantage stream, loss
-        # routing) are the algorithm's job (finalize_group); the sink only
-        # owns the grouping mechanics.
-        await env.algorithm.finalize_group(survivors)
+            if any(rollout.value_trajectory is None for rollout in survivors):
+                raise RuntimeError("value trajectory was not captured before group finalization")
+            await env.algorithm.finalize_group(survivors, build_value_prefixes=self._build_group_value_prefixes)
+        else:
+            await env.algorithm.finalize_group(survivors)
+        if self.credit_audit is not None:
+            self.credit_audit.expect(survivors, source_outcomes, env.algorithm.config, self.value_config)
         self._publish_value_rollouts(survivors)
 
-        # The env has a single sampling temperature; fan it out per token
-        # (context tokens are masked out, so their temperature is don't-care).
-        temperature = env.sampling_args["temperature"]
-        for r in survivors:
-            for sample in r.samples:
-                sample.temperatures = [temperature] * len(sample.token_ids)
-
-        if self.pre_filters:
+        if self.credit_audit is not None:
+            expected_drops = self.credit_audit.apply_filters(survivors, self.pre_filters)
+        elif self.pre_filters:
             apply_filters(self.pre_filters, survivors)
         filtered_by_name: dict[str, int] = {}
         num_filtered = 0
         for r in survivors:
             self.pre_filter_seen += 1
-            if r.is_filtered:
+            info = canonical_duel_fields(getattr(r, "info", {}))
+            if info.get("prime_rl_reward_exclude", False):
+                r.is_filtered = True
+            dropped = r.is_filtered or info.get("prime_rl_duel_rl_exclude", False)
+            if self.credit_audit is not None:
+                reason = expected_drops[id(r)]
+                self.credit_audit.check_filter(r, reason, dropped)
+                if dropped:
+                    self.credit_audit.drop(r, reason or "unexpected_pre_filter")
+            if dropped:
                 self.pre_filter_dropped += 1
                 num_filtered += 1
                 for name, hit in r.filter_results.items():
@@ -318,8 +483,10 @@ class TrainSink:
             r.filter_results = {}
             r.is_filtered = False
             self.pending_batch.append(r)
+            if keep is not None:
+                keep.extend(replay_keys(_retained_samples(r)))
             if self.token_batch_size is not None:
-                self.pending_tokens += r.num_total_tokens
+                self.pending_tokens += _batch_tokens(r)
 
         # Per-group summary. One line per finalized group; per-filter
         # detection breakdown lives at debug level in ``apply_filters``
@@ -347,46 +514,30 @@ class TrainSink:
             return None
         if not isinstance(prompt, str):
             raise TypeError(
-                f"value context prompt must be a string (env={rollout.env_name!r}, task={rollout.task.idx})"
+                f"value context prompt must be a string (env={rollout.env_name!r}, task={rollout.task.data.idx})"
             )
         if not prompt.strip():
             raise ValueError(
                 "value context prompt must contain non-whitespace text "
-                f"(env={rollout.env_name!r}, task={rollout.task.idx})"
+                f"(env={rollout.env_name!r}, task={rollout.task.data.idx})"
             )
 
-        rendered = self.renderer.render_ids(
+        rendered = value_context_renderer(self.renderer).render_ids(
             [{"role": "system", "content": prompt}],
             add_generation_prompt=False,
         )
-        bos_token_id = self.tokenizer.bos_token_id
-        branch_has_bos = [bos_token_id is not None and sample.token_ids[:1] == [bos_token_id] for sample in samples]
-        if len(set(branch_has_bos)) != 1:
-            raise ValueError(
-                "all branches in a rollout must use the same BOS convention "
-                f"(env={rollout.env_name!r}, task={rollout.task.idx})"
-            )
-        rendered_has_bos = bos_token_id is not None and rendered[:1] == [bos_token_id]
-        if rendered_has_bos != branch_has_bos[0]:
-            raise ValueError(
-                "rendered value context and policy branches must use the same BOS convention "
-                f"(env={rollout.env_name!r}, task={rollout.task.idx})"
-            )
-        prefix_token_ids = tuple(rendered[1:] if rendered_has_bos else rendered)
-        if not prefix_token_ids:
-            raise ValueError(
-                f"value context rendered to no prefix tokens (env={rollout.env_name!r}, task={rollout.task.idx})"
-            )
-        prefix = TokenPrefix(
-            token_ids=prefix_token_ids,
-            insert_at=1 if rendered_has_bos else 0,
+        prefix = TokenPrefix.from_rendered(
+            rendered,
+            [sample.token_ids for sample in samples],
+            self.tokenizer.bos_token_id,
+            context=f"env={rollout.env_name!r}, task={rollout.task.data.idx}",
         )
         for branch, sample in enumerate(samples):
             merged_length = len(sample.token_ids) + len(prefix.token_ids)
             if merged_length > self._value_seq_len:
                 raise ValueError(
                     "conditioned value input exceeds value_function.model.seq_len "
-                    f"(env={rollout.env_name!r}, task={rollout.task.idx}, branch={branch}, "
+                    f"(env={rollout.env_name!r}, task={rollout.task.data.idx}, branch={branch}, "
                     f"original_tokens={len(sample.token_ids)}, prefix_tokens={len(prefix.token_ids)}, "
                     f"merged_tokens={merged_length}, seq_len={self._value_seq_len}); "
                     "increase the critic sequence length, shorten the privileged context, "
@@ -394,14 +545,15 @@ class TrainSink:
                 )
         return prefix
 
-    def _build_group_value_prefixes(self, rollouts: list[Rollout]) -> list[TokenPrefix]:
+    def _build_group_value_prefixes(self, rollouts: list[Rollout], recipients: list[int]) -> list[TokenPrefix]:
         prompts = group_leave_one_out_prompts(
             rollouts,
+            recipients=recipients,
             special_tokens=getattr(self.tokenizer, "all_special_tokens", ()),
         )
         prefixes = [
-            self._build_value_prefix(rollout, rollout.samples, prompt=prompt, enabled=True)
-            for rollout, prompt in zip(rollouts, prompts, strict=True)
+            self._build_value_prefix(rollouts[index], rollouts[index].samples, prompt=prompt, enabled=True)
+            for index, prompt in zip(recipients, prompts, strict=True)
         ]
         if any(prefix is None for prefix in prefixes):
             raise RuntimeError("group_leave_one_out prompt unexpectedly produced no value prefix")
@@ -410,27 +562,60 @@ class TrainSink:
     def _publish_value_rollouts(self, rollouts: list[Rollout]) -> None:
         if self._value_publisher is None:
             return
-        trainable_rollouts = [rollout for rollout in rollouts if rollout.samples]
+        trainable_rollouts = [
+            rollout
+            for rollout in rollouts
+            if (rollout.value_trajectory is not None and rollout.value_trajectory.samples) or rollout.samples
+        ]
+        trainable_rollouts = [
+            r for r in trainable_rollouts if r.value_trajectory is None or r.value_trajectory.reward != ()
+        ]
         if not any(rollout.value_returns is not None for rollout in trainable_rollouts):
             return
         if not all(
             rollout.value_returns is not None and rollout.value_version is not None for rollout in trainable_rollouts
         ):
             raise RuntimeError("value evaluator did not attach concrete lambda-return targets")
+        if any(rollout.value_trajectory is None for rollout in trainable_rollouts):
+            raise RuntimeError("value trajectory was not captured before critic publication")
         assert self._value_seq_len is not None
+        prepared: list[ValueTrainingRollout] = []
         for rollout in trainable_rollouts:
             assert rollout.value_returns is not None and rollout.value_version is not None
+            trajectory = rollout.value_trajectory
+            assert trajectory is not None
             samples: list[ValueTrainingSample] = []
-            for sample, targets in zip(rollout.samples, rollout.value_returns, strict=True):
-                if rollout.value_prefix is not None:
-                    token_ids = rollout.value_prefix.apply(sample.token_ids)
-                    mask = rollout.value_prefix.lift(sample.mask, fill=False)
-                    value_targets = rollout.value_prefix.lift(targets, fill=0.0)
+            for branch, (sample, targets, credit_mask) in enumerate(
+                zip(trajectory.samples, rollout.value_returns, trajectory.credit_masks(), strict=True)
+            ):
+                if isinstance(trajectory.reward, tuple) and not any(credit_mask):
+                    continue
+                if trajectory.prefix is not None:
+                    token_ids = trajectory.prefix.apply(list(sample.token_ids))
+                    mask = trajectory.prefix.lift(list(credit_mask), fill=False)
+                    value_targets = trajectory.prefix.lift(targets, fill=0.0)
                 else:
                     value_length = min(len(sample.token_ids), self._value_seq_len)
-                    token_ids = sample.token_ids[:value_length]
-                    mask = sample.mask[:value_length]
+                    token_ids = list(sample.token_ids[:value_length])
+                    mask = list(credit_mask[:value_length])
                     value_targets = targets[:value_length]
+                if len(value_targets) != len(token_ids):
+                    raise ValueError(
+                        f"value sample token and target streams must align (env={rollout.env_name!r}, "
+                        f"task={rollout.task.data.idx}, branch={branch})"
+                    )
+                if isinstance(self._value_loss, ClassificationValueLossConfig):
+                    # Check the float32 targets that will reach the critic after context insertion
+                    # and truncation. Prompt, padding and other uncredited positions have no target.
+                    credited = np.asarray(value_targets, dtype=np.float32)[np.asarray(mask, dtype=bool)]
+                    low, high = self._value_loss.tolerated_target_range
+                    invalid = ~((credited >= low) & (credited <= high))
+                    if invalid.any():
+                        raise ValueError(
+                            f"classification value target {credited[invalid][0]} is outside "
+                            f"reward_range={self._value_loss.reward_range} (env={rollout.env_name!r}, "
+                            f"task={rollout.task.data.idx}, branch={branch})"
+                        )
                 samples.append(
                     ValueTrainingSample(
                         token_ids=token_ids,
@@ -438,17 +623,20 @@ class TrainSink:
                         targets=value_targets,
                     )
                 )
-            self._value_publisher.publish(
+            prepared.append(
                 ValueTrainingRollout(
                     samples=samples,
-                    rollout_id=self._next_value_rollout_id,
-                    policy_version=rollout.policy_version,
+                    rollout_id=self._next_value_rollout_id + len(prepared),
+                    policy_version=trajectory.policy_version,
                     value_version=rollout.value_version,
                 )
             )
+        # Validate every sibling before committing any part of the group to replay.
+        for item in prepared:
+            self._value_publisher.publish(item)
             self._next_value_rollout_id += 1
 
-    def process_batch(self) -> TrainBatch:
+    def process_batch(self, discarded_replay: list[str] | None = None) -> TrainBatch:
         """Pop a cohort off ``pending_batch`` (by rollout count when
         ``batch_size`` is set, by token count when ``token_batch_size`` is
         set), apply post-batch filter annotations, and assemble the
@@ -462,7 +650,7 @@ class TrainSink:
             cut = 0
             running = 0
             for i, r in enumerate(self.pending_batch):
-                running += r.num_total_tokens
+                running += _batch_tokens(r)
                 cut = i + 1
                 if running >= self.token_batch_size:
                     break
@@ -470,13 +658,40 @@ class TrainSink:
             self.pending_batch = self.pending_batch[cut:]
             self.pending_tokens -= running
 
-        if self.post_filters:
+        replay_before_filter = (
+            {id(r): set(replay_keys(_retained_samples(r))) for r in cohort} if discarded_replay is not None else {}
+        )
+        if self.credit_audit is not None:
+            expected_drops = self.credit_audit.apply_filters(cohort, self.post_filters)
+        elif self.post_filters:
             apply_filters(self.post_filters, cohort)
 
         # Samples are pre-built by ``process_rollout``; ``process_group`` already stamped the
         # advantage stream and loss routing on each sample. Filtered rollouts don't ship.
-        shipped_rollouts = [rollout for rollout in cohort if not rollout.is_filtered]
-        samples: list[TrainingSample] = [sample for rollout in shipped_rollouts for sample in rollout.samples]
+        shipped_rollouts = [
+            rollout
+            for rollout in cohort
+            if not rollout.is_filtered
+            and not canonical_duel_fields(getattr(rollout, "info", {})).get("prime_rl_duel_rl_exclude", False)
+            and not getattr(rollout, "info", {}).get("prime_rl_reward_exclude", False)
+        ]
+        if discarded_replay is not None:
+            shipped = {id(r) for r in shipped_rollouts}
+            for rollout in cohort:
+                kept = replay_keys(_retained_samples(rollout)) if id(rollout) in shipped else []
+                discarded_replay.extend(replay_before_filter[id(rollout)].difference(kept))
+        credit_episodes = None
+        if self.credit_audit is not None:
+            sent = {id(r) for r in shipped_rollouts}
+            credit_episodes = []
+            for r in cohort:
+                reason = expected_drops[id(r)]
+                self.credit_audit.check_filter(r, reason, id(r) not in sent)
+                credit_episodes.append({**r.credit_expectation, "drop": reason})
+        samples: list[TrainingSample] = []
+        for rollout in shipped_rollouts:
+            samples.extend(_retained_samples(rollout))
+            samples.extend(getattr(rollout, "observation_samples", ()))
         value_versions = [rollout.value_version for rollout in shipped_rollouts if rollout.value_version is not None]
 
         # ``rollouts`` is the whole arrival window (errored + filtered + survivors); ``samples`` is
@@ -494,6 +709,8 @@ class TrainSink:
             rollouts=rollouts,
             samples=samples,
             shipped_value_version_min=min(value_versions, default=None),
+            training_reward_sources=training_reward_sources(cohort, shipped_rollouts),
+            credit_episodes=credit_episodes,
         )
 
     def reset_pre_filter_stats(self) -> None:
@@ -510,5 +727,16 @@ class TrainSink:
         before clients and evaluator endpoints are closed.
         """
         tasks = list(self.scoring_tasks.values())
+        cancel_scoring_tasks(tasks)
+        if tasks:
+            await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
         self.scoring_tasks.clear()
-        await safe_cancel_all(tasks)
+        # A failed rollout may have returned before its own reference calls
+        # finished cancelling. All rollout tasks have now exited.
+        pending = [
+            drain for env in self.train_envs for drain in getattr(env.algorithm, "pending_reference_cleanup", ())
+        ]
+        if pending:
+            await asyncio.wait(pending)
+        if self.replay is not None:
+            await asyncio.to_thread(self.replay.close)

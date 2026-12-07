@@ -7,7 +7,8 @@ import pytest
 
 from prime_rl.configs.value import ValueEvaluatorConfig
 from prime_rl.value.client import ValueEvaluatorClient
-from prime_rl.value.types import ValueEvaluationResponse, ValueVersionResponse
+from prime_rl.value.service import ValueRequestService, ValueServiceUnavailable
+from prime_rl.value.types import ValueEvaluationRequest, ValueEvaluationResponse, ValueVersionResponse
 
 
 def test_client_adds_response_grace_only_to_the_read_timeout():
@@ -168,3 +169,169 @@ def test_evaluate_rejects_oversized_request_before_http():
         await client.close()
 
     asyncio.run(run_test())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("max_pending_tokens", "max_pending_requests"), [(10, 3), (30, 1)])
+async def test_client_backpressure_with_service_queue(max_pending_tokens, max_pending_requests):
+    config = ValueEvaluatorConfig(
+        max_pending_tokens=max_pending_tokens,
+        max_pending_requests=max_pending_requests,
+        max_batch_tokens=6,
+        batch_wait_ms=0,
+    )
+    service = ValueRequestService(config, seq_len=8, vocab_size=10, version=1)
+    client = ValueEvaluatorClient(config)
+    posted = asyncio.Queue()
+
+    async def post(url, *, content, headers):
+        request = httpx.Request("POST", url, content=content, headers=headers)
+        payload = msgspec.msgpack.decode(content, type=ValueEvaluationRequest)
+        posted.put_nowait(payload.token_ids)
+        try:
+            ticket = service._submit(payload)
+        except ValueServiceUnavailable:
+            return httpx.Response(503, request=request)
+        response = await asyncio.wrap_future(ticket.future)
+        return httpx.Response(200, content=msgspec.msgpack.encode(response), request=request)
+
+    client._client.post = post
+    requests = [asyncio.create_task(client.evaluate([[token] * 6])) for token in range(1, 4)]
+    try:
+        async with asyncio.timeout(3):
+            for version in range(5, 8):
+                tokens = await posted.get()
+                batch = service.take_batch(wait_for_first=False)
+                assert batch is not None and batch.token_ids == tokens
+                assert service.metrics()["value/service_pending_requests"] == 1
+                service.complete(batch, [[float(version)] * len(seq) for seq in tokens], version=version)
+            results = await asyncio.gather(*requests)
+        assert sorted(response.version for response in results) == [5, 6, 7]
+        assert service.metrics()["value/service_rejected_full"] == 0
+        assert service.metrics()["value/service_pending_tokens"] == 0
+    finally:
+        await client.close()
+        service.close()
+        await asyncio.gather(*requests, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_client_skips_saturated_replica_and_honors_global_concurrency():
+    first_endpoint, other_endpoint = "http://first:1", "http://other:2"
+    client = ValueEvaluatorClient(
+        ValueEvaluatorConfig(
+            base_url=[first_endpoint, other_endpoint],
+            max_concurrency=3,
+            max_pending_tokens=10,
+            max_pending_requests=2,
+        )
+    )
+    posted = asyncio.Queue()
+
+    async def post(url, *, content, headers):
+        request = httpx.Request("POST", url, content=content, headers=headers)
+        payload = msgspec.msgpack.decode(content, type=ValueEvaluationRequest)
+        finish = asyncio.get_running_loop().create_future()
+        posted.put_nowait((url, finish))
+        version = await finish
+        response = ValueEvaluationResponse([[0.0] * len(seq) for seq in payload.token_ids], version)
+        return httpx.Response(200, content=msgspec.msgpack.encode(response), request=request)
+
+    client._client.post = post
+    requests = []
+    try:
+        async with asyncio.timeout(3):
+            admissions = []
+            for length in (8, 2, 3):
+                requests.append(asyncio.create_task(client.evaluate([[1] * length])))
+                admissions.append(await posted.get())
+            assert [url for url, _ in admissions] == [
+                f"{first_endpoint}/evaluate",
+                f"{other_endpoint}/evaluate",
+                f"{other_endpoint}/evaluate",
+            ]
+            requests.append(asyncio.create_task(client.evaluate([[1]])))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert posted.empty()  # A replica has capacity but the global limit is full.
+            admissions[1][1].set_result(6)
+            assert (await requests[1]).version == 6
+            url, finish = await posted.get()
+            assert url == f"{first_endpoint}/evaluate"
+            finish.set_result(7)
+            admissions[0][1].set_result(5)
+            admissions[2][1].set_result(6)
+            results = await asyncio.gather(*requests)
+        assert [response.version for response in results] == [5, 6, 6, 7]
+    finally:
+        await client.close()
+        await asyncio.gather(*requests, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_evaluation_releases_capacity_only_after_http_completion():
+    client = ValueEvaluatorClient(ValueEvaluatorConfig(max_pending_tokens=4))
+    posted = asyncio.Queue()
+
+    async def post(url, *, content, headers):
+        finish = asyncio.get_running_loop().create_future()
+        posted.put_nowait(finish)
+        await finish
+        response = ValueEvaluationResponse([[0.0] * 4], version=9)
+        return httpx.Response(
+            200, content=msgspec.msgpack.encode(response), request=httpx.Request("POST", url, headers=headers)
+        )
+
+    client._client.post = post
+    requests = []
+    try:
+        async with asyncio.timeout(3):
+            first = asyncio.create_task(client.evaluate([[1] * 4]))
+            requests.append(first)
+            finish = await posted.get()
+            waiting = asyncio.create_task(client.evaluate([[2] * 4]))
+            requests.append(waiting)
+            await asyncio.sleep(0)
+            waiting.cancel()
+            first.cancel()
+            for task in (waiting, first):
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert not finish.done() and posted.empty()
+            active = asyncio.create_task(client.evaluate([[3] * 4]))
+            requests.append(active)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert posted.empty()  # Caller cancellation did not retire the remote ticket.
+            finish.set_result(None)
+            (await posted.get()).set_result(None)
+            assert (await active).version == 9
+    finally:
+        await client.close()
+        await asyncio.gather(*requests, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_close_wakes_capacity_waiters_and_joins_owned_http():
+    client = ValueEvaluatorClient(ValueEvaluatorConfig(max_pending_requests=1))
+    posted = asyncio.Event()
+
+    async def post(*args, **kwargs):
+        posted.set()
+        await asyncio.Future()
+
+    client._client.post = post
+    running = asyncio.create_task(client.evaluate([[1]]))
+    waiting = asyncio.create_task(client.evaluate([[2]]))
+    try:
+        async with asyncio.timeout(3):
+            await posted.wait()
+            await client.close()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+            with pytest.raises(RuntimeError, match="value evaluator client is closed"):
+                await waiting
+        assert not client._inflight
+    finally:
+        await client.close()
+        await asyncio.gather(running, waiting, return_exceptions=True)

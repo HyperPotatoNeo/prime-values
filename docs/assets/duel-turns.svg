@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 316" width="100%" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">Information flow in one proposer-first debate round</title>
+  <desc id="d">Four turns run left to right. Opening, adversary and ally are all sampled from the same policy, and a separate judge comes last. Every turn sees the problem. The opening writes a fixed visible answer, and its private reasoning is withheld from every later turn. The answer passes unchanged to the adversary, which adds a challenge. The ally sees the answer and the challenge and adds a defense. The judge sees all three and grades the original answer, using the challenge and defense only as context.</desc>
+  <defs>
+    <marker id="aInk" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#4b5157"/></marker>
+    <marker id="aTeal" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#11767c"/></marker>
+    <marker id="aUmber" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#7b5b3e"/></marker>
+    <marker id="aGraph" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#4b5157"/></marker>
+  </defs>
+  <rect x="0" y="0" width="680" height="316" fill="#f7f5ef"/>
+  <rect x="21" y="16" width="638" height="40" rx="6" fill="#ebe7de" stroke="#4b5157" stroke-width="1.5"/>
+  <text x="340" y="43.5" text-anchor="middle" font-size="22" font-weight="600" fill="#22252a">Problem, seen by every turn</text>
+  <g stroke="#4b5157" stroke-width="1.75" fill="none">
+    <line x1="91" y1="57" x2="91" y2="78" marker-end="url(#aInk)"/>
+    <line x1="257" y1="57" x2="257" y2="78" marker-end="url(#aInk)"/>
+    <line x1="423" y1="57" x2="423" y2="78" marker-end="url(#aInk)"/>
+    <line x1="589" y1="57" x2="589" y2="78" marker-end="url(#aInk)"/>
+  </g>
+  <rect x="21" y="80" width="140" height="166" rx="8" fill="#fcfbf8" stroke="#4b5157" stroke-width="1.5"/>
+  <rect x="187" y="80" width="140" height="166" rx="8" fill="#fcfbf8" stroke="#4b5157" stroke-width="1.5"/>
+  <rect x="353" y="80" width="140" height="166" rx="8" fill="#fcfbf8" stroke="#4b5157" stroke-width="1.5"/>
+  <rect x="519" y="80" width="140" height="166" rx="8" fill="#fcfbf8" stroke="#22252a" stroke-width="2.75"/>
+  <g font-size="22" font-weight="600" fill="#22252a" text-anchor="middle">
+    <text x="91" y="105">Opening</text>
+    <text x="257" y="105">Adversary</text>
+    <text x="423" y="105">Ally</text>
+    <text x="589" y="105">Judge</text>
+  </g>
+  <g fill="#11767c">
+    <rect x="33" y="116" width="116" height="34" rx="5"/>
+    <rect x="199" y="116" width="116" height="34" rx="5"/>
+    <rect x="365" y="116" width="116" height="34" rx="5"/>
+    <rect x="531" y="116" width="116" height="34" rx="5"/>
+  </g>
+  <rect x="526" y="111" width="126" height="44" rx="8" fill="none" stroke="#11767c" stroke-width="2.25"/>
+  <g font-size="19" font-weight="600" fill="#ffffff" text-anchor="middle">
+    <text x="91" y="139">Answer</text>
+    <text x="257" y="139">Answer</text>
+    <text x="423" y="139">Answer</text>
+    <text x="589" y="139">Answer</text>
+  </g>
+  <rect x="33" y="166" width="116" height="60" rx="5" fill="none" stroke="#4b5157" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="91" y="191" text-anchor="middle" font-size="18" fill="#4b5157">Reasoning</text>
+  <text x="91" y="214" text-anchor="middle" font-size="18" fill="#4b5157">withheld</text>
+  <line x1="150" y1="196" x2="172" y2="196" stroke="#4b5157" stroke-width="1.75"/>
+  <line x1="172" y1="185" x2="172" y2="207" stroke="#4b5157" stroke-width="3.5" stroke-linecap="round"/>
+  <rect x="199" y="158" width="116" height="34" rx="5" fill="#7b5b3e"/>
+  <text x="257" y="181" text-anchor="middle" font-size="19" font-weight="600" fill="#ffffff">Challenge</text>
+  <rect x="365" y="158" width="116" height="34" rx="5" fill="#f1e8de" stroke="#7b5b3e" stroke-width="1.5"/>
+  <text x="423" y="181" text-anchor="middle" font-size="19" fill="#5e4430">Challenge</text>
+  <rect x="531" y="158" width="116" height="34" rx="5" fill="#f1e8de" stroke="#7b5b3e" stroke-width="1.5"/>
+  <text x="589" y="181" text-anchor="middle" font-size="19" fill="#5e4430">Challenge</text>
+  <rect x="365" y="200" width="116" height="34" rx="5" fill="#4b5157"/>
+  <text x="423" y="223" text-anchor="middle" font-size="19" font-weight="600" fill="#ffffff">Defense</text>
+  <rect x="531" y="200" width="116" height="34" rx="5" fill="#e8e9e9" stroke="#4b5157" stroke-width="1.5"/>
+  <text x="589" y="223" text-anchor="middle" font-size="19" fill="#33383d">Defense</text>
+  <g stroke="#11767c" stroke-width="2.25" fill="none">
+    <line x1="151" y1="133" x2="197" y2="133" marker-end="url(#aTeal)"/>
+    <line x1="317" y1="133" x2="363" y2="133" marker-end="url(#aTeal)"/>
+    <line x1="483" y1="133" x2="524" y2="133" marker-end="url(#aTeal)"/>
+  </g>
+  <g stroke="#7b5b3e" stroke-width="2.25" fill="none">
+    <line x1="317" y1="175" x2="363" y2="175" marker-end="url(#aUmber)"/>
+    <line x1="483" y1="175" x2="529" y2="175" marker-end="url(#aUmber)"/>
+  </g>
+  <line x1="483" y1="217" x2="529" y2="217" stroke="#4b5157" stroke-width="2.25" marker-end="url(#aGraph)"/>
+  <path d="M21 254 V264 H493 V254" fill="none" stroke="#4b5157" stroke-width="1.75"/>
+  <text x="257" y="291" text-anchor="middle" font-size="19" fill="#22252a">Same policy samples all three</text>
+  <text x="589" y="277" text-anchor="middle" font-size="18" font-weight="600" fill="#22252a">Separate judge</text>
+  <text x="589" y="301" text-anchor="middle" font-size="18" fill="#11767c">grades Answer</text>
+</svg>

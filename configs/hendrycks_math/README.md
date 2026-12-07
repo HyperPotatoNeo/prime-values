@@ -1,57 +1,7 @@
-# Hendryck's Math
+# Hendrycks MATH historical recipe
 
-In this example, we demonstrate how to train `Qwen/Qwen3-4B-Instruct-2507` to answer math problems from the Hendryck's Math dataset.
+The [training config](rl.toml) pairs `Qwen/Qwen3-4B-Instruct-2507` with the earlier Verifiers `math-env` interface on `PrimeIntellect/Hendrycks-Math`. It specifies 500 updates, batches of 512 rollouts, groups of 16 answers and a 2,048-token completion cap. The original two-GPU layout used one GPU each for training and inference.
 
-> This example runs on 2 GPUs (1 for inference, 1 for training).
+The original standalone baseline graded 20 examples from the `default` subset of Hendrycks MATH. The config’s in-loop evaluation requests a different taskset, `math500-v1`, every 10 updates with 30 examples and four answers per example.
 
-## Setup
-
-Install the environment:
-
-```bash
-prime env install primeintellect/math-env
-```
-
-Verify installation:
-
-```bash
-uv run python -c "import math_env"
-```
-
-Start the tmux session:
-
-```bash
-bash scripts/tmux.sh
-```
-
-## Baseline Evaluation
-
-Start the inference server:
-
-```bash
-# In the `Inference` pane
-uv run inference --model.name Qwen/Qwen3-4B-Instruct-2507
-```
-
-Evaluate the base model:
-
-```bash
-# In the `Trainer` pane
-uv run vf-eval math-env \
-  -a '{"dataset_name": "PrimeIntellect/Hendrycks-Math", "dataset_subset": "default"}' \
-  -m Qwen/Qwen3-4B-Instruct-2507 \
-  -b http://localhost:8000/v1 \
-  -n 20 \
-  -t 2048
-```
-
-## RL Training
-
-Train with the config file:
-
-```bash
-# In the `Trainer` pane
-uv run rl @ configs/hendrycks_math/rl.toml \
-  --wandb.project your-project-name \
-  --wandb.name your-run-name
-```
+The compatibility inventory marks the training environment `rejected_legacy` and the evaluation taskset `unavailable_native`. A current run needs a supported native taskset and harness. [Compatibility inventory](../compatibility.json) · [Native training profiles](../native/README.md)

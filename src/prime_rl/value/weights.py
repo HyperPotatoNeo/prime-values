@@ -4,22 +4,27 @@ import socket
 import struct
 import time
 from collections.abc import Iterator
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
-import torch.nn as nn
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
-from vllm.distributed.utils import StatelessProcessGroup
 
 from prime_rl.configs.value import NCCLValueWeightBroadcastConfig
 from prime_rl.inference.vllm.worker.nccl import receive_integer, receive_state_dict
 from prime_rl.trainer.conversion_utils import get_max_layer_num
-from prime_rl.trainer.rl.broadcast.nccl import broadcast_integer, broadcast_state_dict, filter_state_dict_by_layers
+from prime_rl.trainer.rl.broadcast.nccl import (
+    broadcast_integer,
+    broadcast_state_dict,
+    filter_state_dict_by_layers,
+)
 from prime_rl.trainer.world import get_world
-from prime_rl.utils.nccl import disable_nccl_p2p_if_unavailable
-from prime_rl.utils.vlm import get_layer_prefix
+from prime_rl.utils.nccl import create_nccl_communicator, disable_nccl_p2p_if_unavailable
+from prime_rl.utils.vlm import get_language_model
+
+if TYPE_CHECKING:
+    from prime_rl.trainer.model import ValueFunctionModel
 
 _VERSION = struct.Struct("!q")
 
@@ -39,6 +44,19 @@ def _recv_exact(connection: socket.socket, size: int) -> bytes:
         chunks.append(chunk)
         remaining -= len(chunk)
     return b"".join(chunks)
+
+
+def materialize_value_layer(
+    layer: dict[str, Tensor], transfer_dtype: torch.dtype, fp32_router_state_keys: frozenset[str]
+) -> dict[str, Tensor]:
+    """Gather a critic layer and cast its floating tensors to the serving dtype, preserving FP32 router state."""
+    resolved = {}
+    for key, value in layer.items():
+        full_value = cast(DTensor, value).full_tensor() if isinstance(value, DTensor) else value
+        if full_value.is_floating_point() and key not in fp32_router_state_keys:
+            full_value = full_value.to(transfer_dtype)
+        resolved[key] = full_value
+    return resolved
 
 
 class ValueWeightPublisher:
@@ -68,19 +86,17 @@ class ValueWeightPublisher:
                 self.control_clients.append(connection)
             control_server.close()
             disable_nccl_p2p_if_unavailable()
-            group = StatelessProcessGroup.create(
-                host=config.host,
-                port=config.port,
-                rank=0,
-                world_size=config.evaluator_world_size + 1,
-                store_timeout=config.timeout,
+            self.communicator = create_nccl_communicator(
+                config.host, config.port, 0, config.evaluator_world_size + 1, device, config.timeout
             )
-            self.communicator = PyNcclCommunicator(group, device=device)
 
     @torch.no_grad()
-    def publish(self, model: nn.Module, version: int) -> None:
+    def publish(self, model: ValueFunctionModel, version: int) -> None:
         state_dict = model.state_dict()
-        layer_prefix = get_layer_prefix(model.config)
+        # The critic registers the text backbone under its own name even when
+        # its original HF config describes a nested multimodal model.
+        decoder_layers = get_language_model(model).layers
+        layer_prefix = next(f"{name}." for name, module in model.named_modules() if module is decoder_layers)
         num_layers = get_max_layer_num(state_dict, layer_prefix)
         if self.communicator is not None:
             announcement = _VERSION.pack(version)
@@ -89,14 +105,10 @@ class ValueWeightPublisher:
             broadcast_integer(version, self.communicator)
             broadcast_integer(num_layers + 1, self.communicator)
         for _, layer in filter_state_dict_by_layers(state_dict, num_layers, layer_prefix):
-            resolved: dict[str, Tensor] = {}
-            for key, value in layer.items():
-                full_value = cast(DTensor, value).full_tensor() if isinstance(value, DTensor) else value
-                if full_value.is_floating_point():
-                    full_value = full_value.to(self.transfer_dtype)
-                resolved[key] = full_value
+            resolved = materialize_value_layer(layer, self.transfer_dtype, model.fp32_router_state_keys)
             if self.communicator is not None:
                 broadcast_state_dict(resolved, self.communicator)
+            del resolved
 
 
 class ValueWeightReceiver:
@@ -122,14 +134,9 @@ class ValueWeightReceiver:
                 time.sleep(0.5)
         self.control.settimeout(config.timeout)
         disable_nccl_p2p_if_unavailable()
-        group = StatelessProcessGroup.create(
-            host=config.host,
-            port=config.port,
-            rank=evaluator_rank + 1,
-            world_size=config.evaluator_world_size + 1,
-            store_timeout=config.timeout,
+        self.communicator = create_nccl_communicator(
+            config.host, config.port, evaluator_rank + 1, config.evaluator_world_size + 1, device, config.timeout
         )
-        self.communicator = PyNcclCommunicator(group, device=device)
 
     def receive(self) -> tuple[int, Iterator[dict[str, Tensor]]]:
         announced_version = _VERSION.unpack(_recv_exact(self.control, _VERSION.size))[0]

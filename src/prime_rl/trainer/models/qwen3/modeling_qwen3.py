@@ -16,7 +16,13 @@ from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
 from prime_rl.trainer.models.layers.mlp import MLP, MLPConfig
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
 from prime_rl.trainer.models.layers.rotary_emb import RotaryEmbedding, RotaryEmbeddingConfig
-from prime_rl.utils.sequence import get_cu_seqlens_from_position_ids
+from prime_rl.utils.sequence import (
+    PackedContextParallel,
+    PackedSequenceMetadata,
+    get_cu_seqlens_from_position_ids,
+    prepare_decoder_varlen_offsets,
+    validate_batched_varlen_mask,
+)
 
 
 def _get_rope_type(config: Qwen3Config) -> str:
@@ -70,6 +76,7 @@ class Qwen3DecoderLayer(GradientCheckpointingLayer):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         cu_seqlens: torch.LongTensor | None = None,
         max_seqlen: int | None = None,
+        packed_cp: PackedContextParallel | None = None,
     ) -> torch.FloatTensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -78,6 +85,7 @@ class Qwen3DecoderLayer(GradientCheckpointingLayer):
             position_embeddings=position_embeddings,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            **({"packed_cp": packed_cp} if packed_cp is not None else {}),
         )
         hidden_states = residual + hidden_states
 
@@ -156,18 +164,38 @@ class Qwen3Model(Qwen3PreTrainedModel):
         input_ids: Optional[torch.LongTensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
         inputs_embeds: Optional[torch.FloatTensor] = None,
+        packing_metadata: PackedSequenceMetadata | None = None,
+        packed_cp: PackedContextParallel | None = None,
     ) -> BaseModelOutputWithPast:
+        r"""
+        packing_metadata (`PackedSequenceMetadata`, *optional*):
+            Boundaries for a batch-one row on this rank.
+        packed_cp (`PackedContextParallel`, *optional*):
+            Global row boundaries and the group that owns this context-parallel shard.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
+        if packed_cp is not None and inputs_embeds.shape[0] != 1:
+            raise ValueError("Packed context parallelism requires a single packed batch row")
+        if packed_cp is not None and position_ids is None:
+            raise ValueError("Packed Ulysses requires the shard of global rotary position IDs")
         if position_ids is None:
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
 
+        if packing_metadata is not None:
+            packing_metadata.validate_shape(inputs_embeds.shape[0], inputs_embeds.shape[1], inputs_embeds.device)
+
         if self.config._attn_implementation in ("flash_attention_2", "flash_attention_3", "fa4"):
-            cu_seqlens, max_seqlen = get_cu_seqlens_from_position_ids(position_ids)
-            torch._dynamo.mark_dynamic(cu_seqlens, 0)
+            if packed_cp is not None:
+                cu_seqlens, max_seqlen = packed_cp.global_metadata.cu_seqlens, packed_cp.global_metadata.max_seqlen
+            elif packing_metadata is None:
+                cu_seqlens, max_seqlen = get_cu_seqlens_from_position_ids(position_ids, inputs_embeds.shape[:2])
+            else:
+                cu_seqlens, max_seqlen = packing_metadata.cu_seqlens, packing_metadata.max_seqlen
+            cu_seqlens = prepare_decoder_varlen_offsets(cu_seqlens, inputs_embeds.shape[0])
         else:
             cu_seqlens = None
             max_seqlen = None
@@ -179,6 +207,7 @@ class Qwen3Model(Qwen3PreTrainedModel):
             hidden_states = decoder_layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
+                packed_cp=packed_cp,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
             )
@@ -189,6 +218,8 @@ class Qwen3Model(Qwen3PreTrainedModel):
 
 @auto_docstring
 class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
+    supports_packed_sequence_metadata = True
+
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
@@ -221,9 +252,15 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         cache_position: Optional[torch.LongTensor] = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         temperature: Optional[torch.Tensor] = None,
+        packing_metadata: PackedSequenceMetadata | None = None,
+        packed_cp: PackedContextParallel | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> PrimeLmOutput:
         r"""
+        packing_metadata (`PackedSequenceMetadata`, *optional*):
+            Boundaries for a batch-one row on this rank.
+        packed_cp (`PackedContextParallel`, *optional*):
+            Global row boundaries and the group that owns this context-parallel shard.
         cache_position (`torch.LongTensor` of shape `(sequence_length)`, *optional*):
             Indices of input tokens in the KV cache. Accepted only for HuggingFace API
             compatibility; prime-rl asserts `use_cache is None` since training does not
@@ -234,11 +271,16 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         temperature (`torch.Tensor` of shape `(batch_size, sequence_length)`, *optional*):
             Per-token temperatures for logprobs/entropy computation when `labels` are provided.
         """
+        validate_batched_varlen_mask(
+            attention_mask, input_ids if input_ids is not None else inputs_embeds, self.config._attn_implementation
+        )
         assert use_cache is None, "use_cache is not supported for custom qwen3 for now"
         assert past_key_values is None, "past_key_values is not supported for custom qwen3 for now"
 
         outputs: BaseModelOutputWithPast = self.model(
             input_ids=input_ids,
+            packing_metadata=packing_metadata,
+            packed_cp=packed_cp,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
         )

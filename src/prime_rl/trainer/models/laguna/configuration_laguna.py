@@ -164,7 +164,9 @@ class LagunaConfig(PretrainedConfig):
 
     def validate_architecture(self) -> None:
         if self.moe_apply_router_weight_on_input:
-            raise NotImplementedError("moe_apply_router_weight_on_input=True is not supported by PrimeRL Laguna.")
+            raise NotImplementedError(
+                "moe_apply_router_weight_on_input=True is not supported by the Proximax Laguna implementation."
+            )
         if len(self.num_attention_heads_per_layer) != self.num_hidden_layers:
             raise ValueError(
                 f"num_attention_heads_per_layer length ({len(self.num_attention_heads_per_layer)}) "

@@ -1,16 +1,38 @@
 ---
 name: monitor-run
-description: Monitor an ongoing prime-rl training run — find the output directory, tail logs, check key metrics, inspect SLURM jobs, and restart safely. Use when asked to check on a run, debug training, or investigate performance.
+description: Monitor an ongoing Proximax training run — find the output directory, tail logs, check key metrics, inspect SLURM jobs, and restart safely. Use when asked to check on a run, debug training, or investigate performance.
 ---
 
 # Monitor a run
+
+For a run submitted with `--elastic-execution`, use the provider receipt to inspect the workers and verify progress. The provider owns status, cancellation, release and resumption. [Elastic operator guide](../../../internal/elastic_run/README.md)
+
+## Native producer profile
+
+Identify the source commit, dependency lock and config recorded for the run. Use the same versions when interpreting its logs or resuming it.
+
+The environment server streams updates during a rollout. Proximax consumes the assembled episode when the stream completes. An active partial stream is not a completed group
+member or a publishable critic sample. Error/cancellation markers still complete
+group accounting; they never count as successful peers.
+
+Reward components are `score × weight` exactly once; unscored `None` entries are
+absent from distributions, not zeros. Raw named environment metrics remain
+separate. The displayed generation timing maps to the new agent span. Token
+batching and optional length penalties retain historical branch-based counters;
+those counts can differ from deduplicated upstream physical-call totals.
+
+Training projection receipts distinguish the retained training prefix from full
+generated text and raw usage. Public trace JSON rounds token floats by default;
+use exact msgpack/Python evidence for numerical comparisons. The original physical
+trace is retained in memory only when projection applies and is excluded from the
+public record. Private task value prefixes remain redacted.
 
 ## Runbook
 
 ### On launch
 
-1. Find the output dir and read the resolved configs at `{output_dir}/configs/` (start with `rl.toml`).
-2. Confirm all processes are alive and the run is making progress.
+1. Find the run’s output directory and read the resolved JSON files in `{output_dir}/configs/`. Start with `orchestrator.json` for rollout settings and `trainer.json` for updates. A single-node Slurm submission also records the parent `rl.json`.
+2. Look for the orchestrator’s first shipment in `logs/orchestrator.log` and the trainer’s corresponding completed step and finite loss in `logs/trainer.log`. If the run is still collecting or warming up the critic, report that stage and the last observed progress.
 3. Write the initial summary into `{output_dir}/STATUS.md`.
 
 ### Recurring check-ins
@@ -34,7 +56,7 @@ Default cadence: **1 hour** (researcher can override). At each check-in:
 **Notes**: anything unusual (errors, restarts, hangs). Omit if nothing notable.
 ```
 
-In W&B, each project auto-gets an **"overview" saved view** (train / eval / stability / performance sections) on its first run — use it for a quick check instead of the auto-generated default workspace.
+For an online W&B run, open the project’s **overview** saved view for training, evaluation, stability and performance. The native sample configs log offline, so follow their progress in the local logs.
 
 ### Restarting a run
 
@@ -55,10 +77,10 @@ After a restart, verify all processes are back up and progress resumed before th
 
 ### Where to find things
 
-- `scripts/tmux.sh` launches the run with a `Launcher` window in the named tmux session. The Claude window receives the output dir and session name in its appended prompt — if either is missing, **ask** rather than guess.
-- `{output_dir}/configs/` — resolved TOMLs (`rl.toml` has the full picture).
+- `bash scripts/tmux.sh --session-name proximax --output-dir outputs/reverse_text_policy` opens a `Launcher` shell and tails logs for the native reverse-text policy example. Launch training in that shell. If you set `--output-dir` on the launcher, pass the same directory to the tmux script when creating the session.
+- `{output_dir}/configs/` holds the resolved role files for local fixed or multi-node Slurm RL. A single-node Slurm preview stores the parent `rl.json` there.
 - `{output_dir}/logs/` — see below.
-- `{output_dir}/rollouts/step_N/` — saved rollouts.
+- The resolved `orchestrator.output_dir` contains `rollouts/step_N/` with saved episodes. In an ordinary combined launch this is `{output_dir}/run_default/rollouts/step_N/`.
 
 ### Logs
 
@@ -87,62 +109,69 @@ grep -E "WARNING|ERROR" {output_dir}/logs/envs/{train,eval}/*.log
 
 ### Metrics
 
-All metrics print to the console log (and W&B when configured).
+The console prints step summaries. A configured monitor records the detailed series below. Online W&B runs expose these in the project, and offline runs keep them locally.
 
-**Progress** — orchestrator log:
+**Progress** on the orchestrator
 
-| Metric | Description |
-|--------|-------------|
-| `reward/{all,env}/mean` | mean training reward |
-| `seq_len/{all,env}/mean` | avg sequence length (tokens) |
-| `num_turns/{all,env}/mean` | avg turns per rollout (multi-turn only) |
-| `is_truncated/{all,env}/mean` | fraction truncated |
-| `empty_rollouts/{all,env}`, `errored_rollouts/{all,env}` | fraction empty/errored |
-| `metrics/{env}/{metric}` | env-specific (e.g. pass rate) |
-| `eval/{env}/{avg@k,pass@k}` | eval scores when configured |
+| Metric | What it counts |
+| --- | --- |
+| `train/agg/all/reward/mean` | Mean reward over all arrivals in the training window, including errors and filtered episodes. |
+| `train/agg/effective/reward/mean` | Reward on non-errored, non-filtered arrivals. This is the population summarized by the console's `Reward` field. |
+| `train/agg/effective/num_output_tokens/mean`, `train/agg/effective/num_turns/mean` | Output length and turns per clean arrival. |
+| `train/agg/all/is_truncated/mean`, `train/agg/all/has_error/mean` | Fractions of arrivals truncated or errored. |
+| `train/<env>/all/metrics/<name>/mean` | An environment-defined metric over arrivals that reported it. |
+| `eval/<env>/effective/avg@<group_size>`, `eval/<env>/effective/pass@<k>` | Evaluation on non-errored episodes. Pass rates require binary rewards. |
+
+Use the environment name in place of `agg` to inspect a single training task. For questions about exactly what shipped, inspect the saved training batch. [Arrival windows and excluded trajectories](../../../docs/training.md#arrival-windows-and-excluded-trajectories)
 
 **Stability** — trainer log:
 
 | Metric | Description |
 |--------|-------------|
-| `mismatch_kl/{all,env}/{mean,std,max}` | KL between trainer and (old) inference policy over trainable tokens |
+| `mismatch_kl/{all,env}/{mean,std,max}` | KL between trainer and inference over policy-sampled RL/reference-KL tokens; omitted when that population is empty |
 | `entropy/{all,env}/{mean,std,max}` | policy entropy over trainable tokens |
 | `masked_advantage_{positive,negative}/mean` | fraction of DPPO-masked tokens with +/- advantage |
 | `optim/grad_norm` | spikes may precede divergence |
 
-**Performance** — trainer and orchestrator step independently, so comparing step times shows who's waiting on whom.
+Entropy and mismatch statistics pool token observations across ranks; `std` uses Bessel correction. Their medians are not collected. Scalar/per-sample/custom metric medians remain available. Included NaNs remain visible, while excluded padding or frozen CE logprobs do not enter mismatch statistics. Do not interpret missing mismatch keys on a pure-CE step as zero mismatch.
+
+**Performance.** The trainer and orchestrator step independently. Align their event times and serving activity before assigning the delay to one stage. [Throughput diagnosis](../../../internal/THROUGHPUT.md#measure-the-pipeline-before-moving-gpus)
 
 | Source | Metric | Description |
 |--------|--------|-------------|
 | trainer | `time/step` | total trainer step |
-| trainer | `time/wait_for_batch` | **high → orchestrator is bottleneck** |
+| trainer | `time/wait_for_batch`, `time/load_data` | The first timer includes rollout input arrival, CPU packing and rank-file availability. The second times batch loading. |
 | trainer | `time/forward_backward`, `time/broadcast_weights`, `time/save_ckpt` | phase timings |
 | trainer | `perf/throughput`, `perf/mfu` | tokens/s and MFU % |
-| orchestrator | `time/step`, `time/generate_completions`, `time/update_weights` | phase timings |
-| orchestrator | `time/wait_for_ckpt` | **high → trainer is bottleneck** |
-| orchestrator | `scheduler/async_level`, `scheduler/inflight_rollouts` | scheduler state |
+| orchestrator | `time/step`, `watcher/last_update_weights_time` | Batch cadence and duration of the latest policy adoption |
+| orchestrator | `time/wait_for_policy` | Time accumulated when dispatch reopens after waiting for a newer policy. Check whether existing requests kept the engines busy. |
+| orchestrator | `dispatcher/off_policy_level_max`, `dispatcher/inflight_train` | Maximum dispatch-version age and number of training rollouts in flight |
 | env server | event loop lag (min/mean/p90/p99/max), active task distribution | periodic |
 
 For live vLLM stats, query Prometheus directly:
 
 ```bash
-curl -s http://localhost:8000/metrics | grep -E "num_requests|gpu_cache_usage"
-# vllm:num_requests_running, vllm:num_requests_waiting, vllm:gpu_cache_usage_perc (→1.0 = KV cache saturated)
+curl -s http://localhost:8000/metrics | grep -E "num_requests|kv_cache_usage|gpu_cache_usage|num_preemptions"
 ```
 
 ### Rollouts
 
-```
-{output_dir}/rollouts/step_N/
-├── train_rollouts.jsonl   # all train rollouts (vf.RolloutOutput, trajectory excluded)
-├── eval_rollouts.jsonl    # only present when eval ran
-└── train_rollouts.bin     # binary batch consumed by the trainer
+Read the resolved `orchestrator.output_dir` from the run's `configs/orchestrator.json`. With the ordinary fixed launcher, the saved episode records normally live under the following paths.
+
+```text
+{output_dir}/run_default/rollouts/step_N/
+├── train_rollouts.jsonl          # canonical arrival window for a shipped batch
+├── eval_rollouts_<env>.jsonl     # an evaluation cohort, when configured
+└── train_rollouts.bin            # trainer-bound batch on filesystem transport
 ```
 
+Count only the canonical training file when inspecting arrivals. The `.shipped.jsonl` file can be another link to the same data, and an `.open.jsonl` can belong to an incomplete window. The rollout count in the journal can exceed the number of episodes in the filtered training batch.
+
 ```bash
-wc -l {output_dir}/rollouts/step_42/train_rollouts.jsonl
-head -1 {output_dir}/rollouts/step_42/train_rollouts.jsonl | python -m json.tool
-jq '.reward' {output_dir}/rollouts/step_42/train_rollouts.jsonl
+step_dir=outputs/reverse_text_policy/run_default/rollouts/step_1
+wc -l "$step_dir/train_rollouts.jsonl"
+head -1 "$step_dir/train_rollouts.jsonl" | python -m json.tool
+jq '.reward' "$step_dir/train_rollouts.jsonl"
 ```
 
 ### Common failure modes
@@ -154,19 +183,12 @@ A few warnings are normal. Escalate when errors are persistent, growing, or hit 
 - **Trainer**: NCCL/CUDA errors, OOM, NaN loss or gradients.
 - **Inference**: NCCL/CUDA errors, OOM, request timeouts.
 
-### Process tree
+### Find the running processes
 
-All processes use `setproctitle` so they're visible in `ps`/`htop`/`pstree`:
+On a Linux host, list the launcher and its active roles by their [process title](../../../src/prime_rl/utils/process.py).
 
-```
-PRIME-RL::Launcher
-├── PRIME-RL::Inference          (vLLM server, GPU 0)
-├── PRIME-RL::Orchestrator       (CPU-only)
-│   └── Verifiers::EnvServer     (ZMQ env server per environment)
-│       └── Verifiers::EnvWorker0..N
-├── torchrun
-│   └── PRIME-RL::Trainer        (GPU 1+)
-└── tail trainer.log
+```bash
+ps -eo pid,ppid,args | grep '[P]roximax::'
 ```
 
-For multi-node runs, trainer and inference processes are on separate nodes — use `srun` or `ssh` to inspect them.
+A local policy-only run has `Proximax::Launcher`, `Proximax::Inference`, `Proximax::Orchestrator` and `Proximax::Trainer`. On a multi-node run, inspect the nodes assigned to each role.

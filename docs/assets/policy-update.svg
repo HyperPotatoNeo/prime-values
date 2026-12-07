@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 360" width="100%" role="img" aria-labelledby="pu-title pu-desc">
+  <title id="pu-title">One asynchronous policy update</title>
+  <desc id="pu-desc">A prompt goes to inference, which samples several answers with policy version n. The task scores them, and the orchestrator groups the scores and assigns credit to each answer. The trainer updates the weights. A separate return path carries a later weight version back to inference, which adopts them for future sampling. An older rollout sampled with version n is still in flight on the sample route.</desc>
+  <defs>
+    <marker id="pu-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#2b2a28"/>
+    </marker>
+    <marker id="pu-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#11767c"/>
+    </marker>
+  </defs>
+  <rect width="680" height="360" fill="#f7f4ec"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#2b2a28">
+    <rect x="24" y="96" width="176" height="96" rx="6" fill="none" stroke="#2b2a28" stroke-width="2.5"/>
+    <text x="112" y="136" font-size="24" font-weight="600" text-anchor="middle">Inference</text>
+    <text x="112" y="168" font-size="18" fill="#6b5a48" text-anchor="middle">samples answers</text>
+    <rect x="252" y="96" width="176" height="96" rx="6" fill="none" stroke="#2b2a28" stroke-width="2.5"/>
+    <text x="340" y="136" font-size="24" font-weight="600" text-anchor="middle">Orchestrator</text>
+    <text x="340" y="168" font-size="18" fill="#6b5a48" text-anchor="middle">assigns credit</text>
+    <rect x="480" y="96" width="176" height="96" rx="6" fill="none" stroke="#2b2a28" stroke-width="2.5"/>
+    <text x="568" y="136" font-size="24" font-weight="600" text-anchor="middle">Trainer</text>
+    <text x="568" y="168" font-size="18" fill="#6b5a48" text-anchor="middle">updates weights</text>
+    <text x="112" y="34" font-size="21" text-anchor="middle">prompt</text>
+    <line x1="112" y1="44" x2="112" y2="92" stroke="#2b2a28" stroke-width="2.5" marker-end="url(#pu-ink)"/>
+    <line x1="200" y1="120" x2="246" y2="120" stroke="#2b2a28" stroke-width="2.5" marker-end="url(#pu-ink)"/>
+    <line x1="200" y1="136" x2="246" y2="136" stroke="#2b2a28" stroke-width="2.5" marker-end="url(#pu-ink)"/>
+    <line x1="200" y1="152" x2="246" y2="152" stroke="#2b2a28" stroke-width="2.5" marker-end="url(#pu-ink)"/>
+    <line x1="200" y1="168" x2="224" y2="168" stroke="#2b2a28" stroke-width="2.5" stroke-dasharray="5 4"/>
+    <text x="340" y="34" font-size="21" text-anchor="middle">task scores</text>
+    <line x1="340" y1="44" x2="340" y2="92" stroke="#2b2a28" stroke-width="2.5" marker-end="url(#pu-ink)"/>
+    <line x1="428" y1="144" x2="474" y2="144" stroke="#2b2a28" stroke-width="2.5" marker-end="url(#pu-ink)"/>
+    <text x="223" y="80" font-size="18" fill="#6b5a48" text-anchor="middle">version n</text>
+    <line x1="223" y1="86" x2="223" y2="112" stroke="#6b5a48" stroke-width="1.5"/>
+    <line x1="214" y1="172" x2="220" y2="204" stroke="#6b5a48" stroke-width="1.5"/>
+    <text x="226" y="222" font-size="18" fill="#6b5a48" text-anchor="middle">older rollout</text>
+    <text x="226" y="244" font-size="18" fill="#6b5a48" text-anchor="middle">still in flight</text>
+    <path d="M568 192 V296 H112 V198" fill="none" stroke="#11767c" stroke-width="3.5" marker-end="url(#pu-teal)"/>
+    <circle cx="568" cy="296" r="6" fill="#11767c"/>
+    <text x="340" y="286" font-size="22" font-weight="600" fill="#11767c" text-anchor="middle">publish updated weights</text>
+    <text x="340" y="330" font-size="18" fill="#11767c" text-anchor="middle">adopted for future sampling</text>
+  </g>
+</svg>

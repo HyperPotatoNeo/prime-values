@@ -1,6 +1,6 @@
-# Algorithm — Debug Configs
+# Historical algorithm examples
 
-Minimal end-to-end configs for the algorithms against bundled verifiers envs, using `PrimeIntellect/Qwen3-0.6B-Reverse-Text-SFT` as the policy.
+These nine configs use the earlier Verifiers environment schema. The Proximax [compatibility inventory](../../compatibility.json) marks all nine as `rejected_legacy`. For a runnable example, use a [native training config](../../native/README.md). The table and commands below document the original setup with `PrimeIntellect/Qwen3-0.6B-Reverse-Text-SFT` as the policy.
 
 | Config | Algorithm | Frozen model | Notes |
 |---|---|---|---|
@@ -14,13 +14,11 @@ Minimal end-to-end configs for the algorithms against bundled verifiers envs, us
 | `echo.toml` | `echo` | none | multi-turn `alphabet-sort`; CE on observation tokens |
 | `mixed_grpo_opd.toml` | `grpo` + `opd` (per env) | local vLLM (`Qwen3-0.6B-Reverse-Text-RL`) | two envs, one run; heterogeneous batches (with/without `ref_logprobs`) |
 
-The policy inference server is auto-launched on GPU 0 at `http://localhost:8000/v1` with `gpu_memory_utilization=0.5`. The local frozen model (used by `opd*.toml`, `sft_distill.toml` / `sft_distill_lora.toml`, and `mixed_grpo_opd.toml`) is **not** auto-launched — start it manually on GPU 1.
-
-Frozen models are declared inline on the algorithm, named where the model is used — `[orchestrator.algo.teacher]` for `opd`, `[orchestrator.algo.sampling.source]` for `sft` — with `name` + `base_url`. `opsd` declares none (it self-distills against the live policy). prime-rl never hosts them; only the trainable policy's server is managed by the `rl` entrypoint.
+In the original setup, the launcher served the trainable policy on GPU 0 at `http://localhost:8000/v1` with `gpu_memory_utilization=0.5`. OPD and hard SFT distillation also used a separate frozen model on GPU 1. The OPD config named it under `orchestrator.algo.teacher`, and SFT used `orchestrator.algo.sampling.source`. OPSD used the live policy with a demonstration in context.
 
 ## Start the local frozen model
 
-Needed for `opd*.toml`, `sft_distill.toml` / `sft_distill_lora.toml`, and `mixed_grpo_opd.toml`:
+The historical teacher launch for OPD, hard distillation and mixed GRPO/OPD was
 
 ```bash
 CUDA_VISIBLE_DEVICES=1 uv run inference \
@@ -32,31 +30,6 @@ CUDA_VISIBLE_DEVICES=1 uv run inference \
 
 ## Run the debug configs
 
-Every config writes to the default `outputs/` directory, so running two back-to-back — or re-running one — fails with `FileExistsError`. Pass a distinct `--output-dir outputs/<algo>` per config (recommended for a sweep) or `--clean-output-dir` to wipe and restart.
-
-```bash
-# GRPO (no frozen model)
-uv run rl @ configs/debug/algorithms/grpo.toml --output-dir outputs/grpo
-
-# MaxRL (no frozen model)
-uv run rl @ configs/debug/algorithms/max_rl.toml --output-dir outputs/max_rl
-
-# OPD (needs the frozen model on port 8001)
-uv run rl @ configs/debug/algorithms/opd.toml --output-dir outputs/opd
-uv run rl @ configs/debug/algorithms/opd_lora.toml --output-dir outputs/opd_lora
-
-# SFT distillation (needs the frozen model on port 8001)
-uv run rl @ configs/debug/algorithms/sft_distill.toml --output-dir outputs/sft_distill
-uv run rl @ configs/debug/algorithms/sft_distill_lora.toml --output-dir outputs/sft_distill_lora
-
-# Self-distillation against the live policy (no frozen model)
-uv run rl @ configs/debug/algorithms/self_distill.toml --output-dir outputs/self_distill
-
-# ECHO (no frozen model; multi-turn env)
-uv run rl @ configs/debug/algorithms/echo.toml --output-dir outputs/echo
-
-# Mixed per-env algorithms: GRPO + OPD in one run (needs the frozen model on port 8001)
-uv run rl @ configs/debug/algorithms/mixed_grpo_opd.toml --output-dir outputs/mixed_grpo_opd
-```
+The native loader rejects the flat environment IDs in these nine files. To run reverse-text now, use a complete [native training profile](../../native/README.md#fixed-local-launch). When adapting a historical method, keep the native environment block and bring over the algorithm settings you need. Set up a compatible teacher endpoint for OPD or hard distillation. The table above names the original settings for comparison.
 
 See [docs/algorithms.md](../../../docs/algorithms.md) for what each algorithm does and how to author your own.

@@ -1,65 +1,40 @@
-# Development
+# Developing Proximax
 
-This page covers workflows for developing on `prime-rl` itself — running the test suite, contributing changes, and adding new model architectures with the small-scale tooling we use to iterate on MoE families without booting up a 100B+ run.
+Use the component's own environment. A change to a loss or critic belongs with a numerical test. A change to a launcher belongs with a real config or lifecycle check. For a protocol or prompt, start with the [Duel algorithms](../packages/duel_rl/) or the [task source](../tasks/).
 
-## Table of Contents
+## Build the handbook
 
-- [Test Suite](#test-suite)
-  - [Layout](#layout)
-  - [Running Tests Locally](#running-tests-locally)
-  - [CI Workflows](#ci-workflows)
-  - [Markers](#markers)
-- [Pre-Commit Hooks](#pre-commit-hooks)
-- [Adding a New Model](#adding-a-new-model)
-  - [Implement the Modeling Code](#implement-the-modeling-code)
-  - [Register a Mini Preset](#register-a-mini-preset)
-  - [Run the Smoke Test](#run-the-smoke-test)
-
-## Test Suite
-
-The test suite is split into three tiers, each with its own CI workflow.
-
-### Layout
-
-- **`tests/unit/`** — fast-running, hermetic tests for isolated logic: config parsing and validation, advantage / loss / scheduler / packer math, individual dataset paths, model-conversion roundtrips, etc. Tests that need a GPU are tagged with the `gpu` marker.
-- **`tests/integration/`** — full-stack RL/SFT runs on a tiny model end-to-end through inference + orchestrator + trainer.
-- **`tests/nightly/`** — runs the configs in [`examples/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples) every night to catch regressions in the shipped examples.
-
-### Running Tests Locally
+From the repository root, build the site under `site/` or serve a live preview at `http://127.0.0.1:8000/`. Both commands install the documentation dependencies in an isolated Python 3.12 environment. A strict build checks links throughout the handbook.
 
 ```bash
-uv run pytest -v                                           # everything
-uv run pytest tests/unit -v                                # unit only
-uv run pytest tests/integration -v                         # integration only
-uv run pytest -v -m "not gpu"                              # CPU-only subset (mirrors CPU CI)
-uv run pytest -v -m gpu                                    # GPU-only subset
-uv run pytest tests/integration/test_reverse_text.py -vvs  # one specific scenario
+uv run --isolated --no-project --python 3.12 --with-requirements docs-requirements.txt mkdocs build --strict
+uv run --isolated --no-project --python 3.12 --with-requirements docs-requirements.txt mkdocs serve
 ```
 
-### CI Workflows
+Search and typeset equations work on the local server without network access once the dependencies are installed. Write relative links in the Markdown source. During the build, links outside `docs/` resolve to the file or directory at the current Git commit on GitHub.
 
-| Workflow | Trigger | What runs | Where |
-|---|---|---|---|
-| [`cpu_tests.yaml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/.github/workflows/cpu_tests.yaml) | every PR + push to `main` | `pytest tests/unit -m "not gpu"`, plus a slim-wheel install check that `prime-rl-configs` imports cleanly without heavy deps (no torch / vllm / transformers / wandb / verifiers / datasets / liger / loguru in `sys.modules`) | `ubuntu-latest` |
-| [`gpu_tests.yaml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/.github/workflows/gpu_tests.yaml) | every non-draft PR + push to `main` | `pytest tests/unit -m gpu`, plus a matrix of named integration scenarios (`reverse_text`, `reverse_text_sft`, `reverse_text_lora`, `reverse_text_moe`, `reverse_text_multi_run`, `reverse_text_rl_opd`, `reverse_text_rl_sft`, `reverse_text_sft_lora`, `alphabet_sort`, `benchmark_regression`) | self-hosted GPU runners (`vm`, `4xa6000`) |
-| [`nightly_tests.yaml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/.github/workflows/nightly_tests.yaml) | 03:00 PST daily + manual `workflow_dispatch` (single-file filter optional) | every file in `tests/nightly/`, one matrix job per file | `research-cluster` |
+## Test entry points
 
-The GPU + Nightly workflows skip drafts — open the PR as **Draft** until you're ready to consume CI compute, then mark it ready for review to trigger the GPU matrix.
+Run these commands from the repository root after the [Linux installation](../skills/install/SKILL.md). For tests on a worker, use its own checkout or export the revision with `--full-source` to include the test files. [Source export instructions](../internal/elastic_run/README.md)
 
-### Markers
+| What to check | Command |
+| --- | --- |
+| Config, policy loss and gradients, value targets, replay, orchestration and checkpoint logic | `uv run --locked pytest tests/unit -m 'not gpu'` |
+| Elastic worker protocols, checkpoint utilities, resource planning and sizing | `uv run --locked pytest tests/elastic internal/pipeline_sizing` |
+| Nemotron task, Duel roles, judge inputs and saved episodes | `uv run --locked pytest tests/tasks/nemotron` |
+| Runtime integrity | `uv run --locked pytest internal/chat_runtime` |
+| CUDA numerical kernels and weight transfer | `uv run --locked pytest tests/unit -m gpu` |
+| Policy-only and independent-critic training, fresh and resumed | `uv run --locked pytest tests/integration/test_native_profile.py -v` |
+| Packed Qwen3.5 recurrent states and BF16 convolution output and gradients | `uv run --locked pytest tests/integration/test_packed_context_parallel.py -k packed_gdn` |
+| Two-GPU SFT start and resume, with full weights and LoRA | `uv run --locked pytest tests/integration/test_reverse_text_sft.py -v` |
 
-Two pytest markers are declared in `pyproject.toml` (`addopts = "--strict-markers"`):
+For the checkout-based layout planner on a Python 3.12 host, run `PYTHONPATH=src python -m unittest discover -s tests/elastic -p test_planner.py`. The GPU integration checks use the native Linux training environment.
 
-- `gpu` — gate a test that needs CUDA. CPU CI uses `-m "not gpu"`; the GPU unit job uses `-m gpu`.
-- `slow` — gate a test that's expensive enough you'd usually skip it locally. Deselect with `-m "not slow"`.
+On a four-GPU host, the native RL lifecycle test runs Qwen3-0.6B with thinking disabled and a 64-token answer budget. It checks trainer progress, policy weights, checkpoints and restored counters. The critic case also verifies finite critic losses and evaluator versions. For a CPU check of loss values and gradients, use `tests/unit/train/rl/test_loss.py`. It exercises the same objective cases as the CUDA tests.
 
-## Pre-Commit Hooks
+Set `DUEL_RL_TOKENIZER` to a local Qwen3.5 tokenizer snapshot to exercise token-exact task checks. The [config inventory](../configs/compatibility.json) records which historical examples the native runtime rejects and which require a separate task plugin. [Duel contracts](duel-rl.md)
 
-Install the [pre-commit](https://pre-commit.com) hooks before your first commit so ruff check + format run on staged Python files automatically:
-
-```bash
-uv run pre-commit install
-```
+To check a saved single-branch text episode after changing admission or packing, run `uv run --locked python tests/integration/replay_saved_admission.py --episodes /path/to/episodes --output /path/to/report.json`. The replay checks tokens, sampling masks and log probabilities against the saved physical trace.
 
 ## Adding a New Model
 
@@ -69,72 +44,54 @@ Bringing up a new model family is three steps: implement the modeling code, regi
 
 Drop the modeling code under `src/prime_rl/trainer/models/<arch>/` (HF-compatible config, modeling, and weight conversion). Mirror the layout of an existing family — `glm4_moe/` or `qwen3_moe/` are good starting points.
 
-### Register a Mini Preset
+### Qualify live weight publication
 
-Add an entry to [`scripts/mini_moe.py`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/scripts/mini_moe.py) so the smoke-test workflow can build a ~0.5B test model in your architecture. The preset names the config class, picks small dimensions, and wires up the HF + PrimeRL model classes plus a tokenizer source:
+When adding a custom trainer or converting an existing Hugging Face model to a custom implementation, exercise both `model.impl = "custom"` and automatic selection in a managed run with the policy transport omitted. Confirm that the resolved live transport is NCCL. Compare two successive trained versions with the same versions loaded from durable checkpoints. Check every inference replica and tensor-parallel rank. Compare with a fresh inference model loaded directly from the checkpoint, and overwrite the resident weights before the live reload so stale tensors are detectable. Include tied weights, persistent buffers, expert packing, and any vision encoder or loop-specific parameters that the architecture uses. A frozen serving benchmark exercises only the initial checkpoint.
 
-```python
-ARCH_PRESETS = {
-    "glm4_moe": {
-        "config_class": Glm4MoeConfig,
-        "config_kwargs": dict(hidden_size=1024, num_hidden_layers=24, n_routed_experts=8, ...),
-        "hf_model_class": HFGlm4MoeForCausalLM,
-        "prime_model_class": PrimeRLGlm4MoeForCausalLM,
-        "tokenizer_source": "THUDM/GLM-4-9B-0414",
-    },
-    # add your arch here
-}
-```
+For recurrent policies with a variable number of passes, the checkpoint contains the shared physical weights once. Keep the loop depth, per-pass caches and auxiliary drafter configuration consistent between the two loads. If serving uses a quantized checkpoint or a separate speculative model, qualify its conversion and reload path with the deployed engine before enabling live training.
 
-### Run the Smoke Test
+### Register a mini preset
 
-Build the mini model. This creates a ~543M-parameter GLM-4 MoE (1024 hidden, 24 layers, 8 experts) with random weights, copies the tokenizer from the original GLM-4 model, and verifies the HF↔PrimeRL roundtrip is lossless:
+Add the model to `ARCH_PRESETS` in [the mini-model builder](../scripts/mini_moe.py). The `glm4_moe` entry specifies the model dimensions, Hugging Face and trainer classes, and the tokenizer to copy. Use that entry to exercise the workflow before adding another family.
+
+### Run the mini-model smoke test
+
+Build the random-weight GLM-4 MoE checkpoint and verify its conversion between Hugging Face and the trainer. The preset uses 24 layers, hidden size 1,024 and eight routed experts. The builder needs access to the preset's tokenizer.
 
 ```bash
-uv run python scripts/mini_moe.py --arch glm4_moe --output-dir ./mini-glm-moe
+uv run --locked python scripts/mini_moe.py --arch glm4_moe --output-dir ./mini-glm-moe
 ```
 
-To re-verify the roundtrip after a modeling-code change without re-creating the model:
+To check an existing mini checkpoint again, repeat that command with `--verify-only`.
+
+Warm up the checkpoint on the reverse-text SFT dataset using one GPU. The command selects the SFT data loader and saves Hugging Face weights at step 200. Use fresh output directories for this run and the RL run below.
 
 ```bash
-uv run python scripts/mini_moe.py --arch glm4_moe --output-dir ./mini-glm-moe --verify-only
-```
-
-Warm up the random-weight mini model with SFT on reverse-text so KL divergence becomes meaningful in the RL phase. Loss drops from ~12 to ~2.5 — the output won't be coherent, but the distribution is non-trivial. A pre-built SFT'd checkpoint lives at [samsja/mini-glm-moe](https://huggingface.co/samsja/mini-glm-moe) if you want to skip this step:
-
-```bash
-uv run sft @ configs/debug/moe/sft/train.toml \
+uv run --locked sft @ configs/debug/moe/sft/train.toml \
   --model.name ./mini-glm-moe \
+  --data.type sft \
   --data.name PrimeIntellect/Reverse-Text-SFT \
-  --data.type null \
-  --max_steps 200 \
+  --max-steps 200 \
   --optim.lr 1e-4 \
-  --ckpt.weights
+  --ckpt.interval 200 \
+  --output-dir outputs/mini-glm-sft
 ```
 
-Then run the full RL stack on reverse-text:
+Prepare the chat runtime and define `run_native_rl` as shown in the [fixed local launch instructions](../configs/native/README.md#fixed-local-launch). From the same shell, start native reverse-text RL from the saved weights on two GPUs. The default renderer uses the GLM tokenizer's own chat template. This smoke uses the native example's three policy updates, groups of eight and 64-token answer budget.
 
 ```bash
-uv run rl @ configs/ci/integration/reverse_text_moe/start.toml \
-  --model.name samsja/mini-glm-moe \
+run_native_rl @ configs/native/reverse_text_policy.toml \
+  --model.name ./outputs/mini-glm-sft/weights/step_200 \
   --trainer.model.impl custom \
+  --orchestrator.renderer.name default \
   --inference.gpu-memory-utilization 0.7 \
-  --inference.model.max-model-len 2048
+  --output-dir outputs/mini-glm-rl
 ```
 
-What to look for:
-
-- **No crashes.** Validates the full inference + orchestrator + trainer pipeline end-to-end.
-- **Finite, non-zero KL.** Confirms the reference distribution is meaningful.
-- **Loss reasonable.** Not NaN, not stuck.
-
-Don't expect reward to climb meaningfully in 20 steps on a random model.
+Check that all three trainer updates complete with finite losses and that the final policy weights are written. The smoke exercises loading, generation and training. Reward convergence needs a longer run.
 
 ### Requirements for merging a new model
 
-Before merging a new model, you need to ensure the following:
+Register the config and model in the trainer’s auto-loader. An implementation with a custom checkpoint format must recognize both state dict formats and convert between them. The base class defines `is_hf_state_dict`, `is_prime_state_dict`, `convert_to_hf` and `convert_to_prime`, along with per-layer conversions for paths that load or publish one layer at a time. Implement the methods used by the model’s supported paths. [Model registry](../src/prime_rl/trainer/models/__init__.py) · [Conversion contract](../src/prime_rl/trainer/models/base.py)
 
-- The model is correctly registered and defines and all the required methods - such as `convert_hf_layer_to_tt` and `convert_tt_layer_to_hf`.
-- The small smoke test passes.
-
-In the PR that adds the new model, you also need to provide a table covering the KL mismatch across 20 steps on `math` environment with `batch_size=64`. All the entries in the table must lower than 0.015. If this is not met, the PR will not be merged (unless reasonable justification is provided). This is to ensure all our models are consistent and their implementations match the implementations in the inference framework.
+Verify the conversion round trip on the mini checkpoint and complete the training smoke above. If the model supports live publication, also compare a published update with a fresh load of the same checkpoint. [Live weight checks](#qualify-live-weight-publication)

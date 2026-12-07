@@ -93,6 +93,26 @@ class CPUOffloadOptimizer:
         self._move_states("cpu")
         self._initialized = True
 
+    def empty_checkpoint_moment(self, parameter, dtype):
+        """Allocate DCP's target shard directly in its offloaded storage."""
+        if isinstance(parameter, DTensor):
+            if dtype != parameter.dtype:
+                raise ValueError("Checkpoint moment dtype differs from the parameter dtype")
+            # Keep the CUDA mesh, placement and logical device for later steps,
+            # exactly as _move_states does for an offloaded DTensor.
+            moment = parameter.detach()
+            moment._local_tensor = torch.empty_like(parameter._local_tensor, device="cpu", pin_memory=self.pin_memory)
+            return moment
+        return torch.empty_like(parameter, dtype=dtype, device="cpu", pin_memory=self.pin_memory)
+
+    def restore_offloaded_state(self, state, parameters):
+        """Bind loaded CPU slots without Optimizer.load_state_dict moving them to CUDA."""
+        self.optimizer.state.clear()
+        self.optimizer.state.update({parameters[name]: slots for name, slots in state["state"].items()})
+        for group, loaded in zip(self.param_groups, state["param_groups"], strict=True):
+            group.update({key: value for key, value in loaded.items() if key != "params"})
+        self._initialized = True
+
     @property
     def param_groups(self):
         return self.optimizer.param_groups

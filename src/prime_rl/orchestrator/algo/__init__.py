@@ -11,7 +11,7 @@ turns the signal half into runtime objects (the sampling half is the env's
   component, a "teacher", ...). One instance per env, built by
   :func:`build_algorithm`. A new credit-assignment scheme is a new named class:
   subclass :class:`Algorithm`, assign advantages in the hook whose timing fits,
-  and register it below.
+  and register it in ``algo.registry``.
 - ``base`` — the :class:`Algorithm` base class, whose non-virtual
   ``finalize_rollout`` / ``finalize_group`` methods the pipeline drives.
 - ``advantage`` — shared rollout-credit math for group baselines and GAE.
@@ -29,7 +29,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from prime_rl.configs.algorithm import GRPOAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm, connect_frozen_pool
 from prime_rl.orchestrator.algo.echo import EchoAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
@@ -41,53 +40,24 @@ from prime_rl.orchestrator.algo.sft import SFTDistillAlgorithm
 from prime_rl.orchestrator.types import Rollout
 
 if TYPE_CHECKING:
-    from prime_rl.configs.algorithm import AlgoConfig
-    from prime_rl.configs.value import ValueFunctionConfig
-    from prime_rl.utils.client import InferencePool
-    from prime_rl.value.client import ValueEvaluatorClient
-
-# Runtime dispatch is keyed on ``algo.type`` — it names the algorithm, and
-# each config class's defaults are its vetted parameterization.
-ALGORITHM_CLASSES: dict[str, type[Algorithm]] = {
-    "grpo": GRPOAlgorithm,
-    "echo": EchoAlgorithm,
-    "max_rl": MaxRLAlgorithm,
-    "opd": OPDAlgorithm,
-    "opsd": OPSDAlgorithm,
-    "sft": SFTDistillAlgorithm,
-}
+    from prime_rl.orchestrator.algo.registry import ALGORITHM_CLASSES, DuelRLAlgorithm, build_algorithm
 
 
-def build_algorithm(
-    config: AlgoConfig,
-    policy_pool: InferencePool,
-    *,
-    value_evaluator: ValueEvaluatorClient | None = None,
-    value_config: ValueFunctionConfig | None = None,
-    policy_seq_len: int | None = None,
-) -> Algorithm:
-    cls = ALGORITHM_CLASSES[config.type]
-    assert cls.action_loss_type == config.action_loss_type  # config and runtime declare in two places
-    # The Algorithm is the runtime of the algorithm config's training signal
-    # (its sibling Sampler interprets the sampling half). Every algorithm is
-    # handed the live policy pool — opsd self-distills against it, others may
-    # judge against it or ignore it. Other models (a frozen teacher, a hint
-    # renderer) are built from the algorithm's own config in setup().
-    if isinstance(config, GRPOAlgoConfig):
-        return cls(
-            config,
-            policy_pool,
-            value_evaluator=value_evaluator,
-            value_config=value_config,
-            policy_seq_len=policy_seq_len,
-        )
-    return cls(config, policy_pool)
+def __getattr__(name):
+    # A plugin can import algo.base before the registry has imported that plugin.
+    if name in {"ALGORITHM_CLASSES", "DuelRLAlgorithm", "build_algorithm"}:
+        from prime_rl.orchestrator.algo import registry
+
+        return getattr(registry, name)
+    raise AttributeError(name)
 
 
 __all__ = [
+    "ALGORITHM_CLASSES",
     "Algorithm",
     "EchoAlgorithm",
     "GRPOAlgorithm",
+    "DuelRLAlgorithm",
     "MaxRLAlgorithm",
     "OPDAlgorithm",
     "OPSDAlgorithm",

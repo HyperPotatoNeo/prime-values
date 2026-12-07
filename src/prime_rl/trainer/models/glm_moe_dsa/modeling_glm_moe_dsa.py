@@ -134,6 +134,12 @@ class GlmMoeDsaPreTrainedModel(PreTrainedModelPrimeRL):
         "hidden_states": GlmMoeDsaDecoderLayer,
     }
 
+    @classmethod
+    def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
+        # Upstream's router selection bias is this fork's `mlp.expert_bias`, served as
+        # `mlp.gate.e_score_correction_bias` (F32 in the GLM-4.5-Air checkpoint).
+        return name.endswith("mlp.expert_bias")
+
     def _init_weights(self, module):
         super()._init_weights(module)
 
