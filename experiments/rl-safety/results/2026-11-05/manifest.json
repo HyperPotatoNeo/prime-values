@@ -9,7 +9,7 @@
     "bytes": 26891157,
     "sha256": "b75ae90602c9b0c792b09183b497c953b7585d4826a7b69a07d92004884055aa",
     "files_verified": 445,
-    "persistent_location": "prime-values-shared:/data/rl-safety-001/evidence.tar.gz"
+    "persistent_location": "private validation storage"
   },
   "runtime": {
     "image": "primeintellect/prime-rl@sha256:e175fb968a270de9450cde72817ebac0a97087fbfc3b7765f1c10cc5b5886209",
@@ -26,9 +26,9 @@
   "large_checkpoints": "Node-local full Qwen checkpoints are disposable; archive retains metadata/scalars/logs, not full Qwen states.",
   "cleanup": {
     "jobs_deleted": [
-      "pv-rl-safety-001",
-      "pv-rl-safety-002",
-      "pv-rl-safety-003"
+      "example-job-2",
+      "example-job-3",
+      "example-job-4"
     ],
     "remaining_test_pods": 0,
     "unrelated_training": "untouched",

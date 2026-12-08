@@ -14,8 +14,8 @@
       "toml_sha256": "4233a45a940647c7f7a061d055b2c8142a75b6afc78000a62ae5c9b121f7235e"
     }
   ],
-  "real_launcher_writer": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/sequence-boundary-candidate/src/prime_rl/entrypoints/rl.py",
-  "real_child_cli": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/prime-values-analysis/deps/pydantic-config/src/pydantic_config/cli.py",
+  "real_launcher_writer": "/example/validation-workspace/work/sequence-boundary-candidate/src/prime_rl/entrypoints/rl.py",
+  "real_child_cli": "/example/validation-workspace/work/prime-values-analysis/deps/pydantic-config/src/pydantic_config/cli.py",
   "no_processes_launched": true,
   "source_revision_supplement": {
     "old_episodes_sha256": "73c3361690f1d93ea81e681cd58f0fc871607fcce9b54736e02b8b7ed3626abf",

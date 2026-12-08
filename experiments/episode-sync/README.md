@@ -45,5 +45,4 @@ The first local check used isolated Python 3.12, Torch 2.11 and Transformers
 dependencies were independently resolved; it complements the previously
 recorded frozen cluster evidence rather than reproducing that environment.
 The unmodified baseline passed 157 focused checks. Results for each completed
-unit are recorded beside this document and in the private Resolution research
-cache under `projects/prime-values/`.
+unit are recorded beside this document and in the private research archive.

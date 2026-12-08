@@ -1,5 +1,5 @@
 {
-  "source": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/native-producer-cpu/.venv/lib/python3.12/site-packages/renderers/qwen3.py",
+  "source": "/example/validation-workspace/work/native-producer-cpu/.venv/lib/python3.12/site-packages/renderers/qwen3.py",
   "source_sha256": "9fa7803482c42a7c47ac1511d9a8740f472c1d1e2e18db20836632096f00cff9",
   "harness_sha256": "895fdadbd7c83d06c52cdbd2e8b98e9413d35d2bd6424796d3b134a91a6d7966",
   "config": {

@@ -1,5 +1,7 @@
 # Validation and experiment records
 
+The public records use aliases for deployment identifiers and example paths for local workspaces. Times, hardware counts, outcomes and measured values come from the original runs. The [checksum table](public-release/redactions.tsv) pairs the original and published SHA-256 values for each redacted JSON, TOML or XML record. Historical manifests retain the hashes of the original bytes.
+
 This index tracks the staged PrimeRL synchronization work while keeping Prime Values' independent value plane and learning contracts explicit. Detailed configurations, tests, results and limitations live with each milestone; bulky artifacts stay outside Git with recorded locations and checksums.
 
 | Milestone | Purpose | Records |
@@ -26,6 +28,6 @@ The [initial upstream audit and staged plan](upstream-plan.txt) preserves the or
 
 The recorded native single-trace profile has completed producer, backend and sampled-weight attribution acceptance, alongside the earlier value-ownership and execution improvements. Numerical fixtures, real training/restart evidence and known limitations are recorded per unit. These results do not imply reward improvements or universal compatibility.
 
-[PR #8](https://github.com/HyperPotatoNeo/prime-values/pull/8) collects these units for the public native profile. The owner selected native RG mix and reverse-text with the historical runtime retained separately. The [final review record](https://github.com/resolutionorg/siddarth-research-cache/tree/main/projects/prime-values/records/2026-11-06-pr-review) records adversarial findings, native test-fixture repairs, published-diff checks and observed CI outcomes. Native GPU lifecycle checks are distinct from historical convergence tests; unexecuted checks are not acceptance evidence.
+[PR #8](https://github.com/HyperPotatoNeo/prime-values/pull/8) collects these units for the public native profile. The owner selected native RG mix and reverse-text with the historical runtime retained separately. The final review covered adversarial findings, native test-fixture repairs, published-diff checks and observed CI outcomes. Native GPU lifecycle checks are distinct from historical convergence tests; unexecuted checks are not acceptance evidence.
 
 The [environment inventory and dependency assessment](dependency-migration/README.md) remain the reference for compatibility outside that profile. Existing legacy configurations must not be silently mapped to different native tasks. New objectives, staleness eligibility, adaptive scheduling and sampling-mask replay remain separately scoped work rather than implicit changes to training defaults.

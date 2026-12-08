@@ -53,7 +53,7 @@
   },
   "dataset_local_cache": "work/native-rg-results/dataset-cache/rg-dataset",
   "dataset_archive": "work/native-rg-results/rg-cache.tar.gz",
-  "dataset_retention": "Original saved /data/rg-dataset on prime-values-shared was mounted read-only; complete original four files exported and hash-verified. Dataset archive remains local/PVC and is excluded from this compact evidence archive and Git.",
+  "dataset_retention": "Original saved /data/rg-dataset on the private validation volume was mounted read-only; complete original four files exported and hash-verified. Dataset archive remains local/PVC and is excluded from this compact evidence archive and Git.",
   "tokenizer": "Qwen/Qwen3-4B-Instruct-2507 at cdbee75f17c01a7cc42f958dc650907174af0554, tokenizer/config only; file hashes in authoritative receipt.",
   "limitations": [
     "Deterministic completion endpoint proves actual rendering, request construction, transport, scoring, and training data/credit wiring, not vLLM kernel behavior or learned-model quality.",

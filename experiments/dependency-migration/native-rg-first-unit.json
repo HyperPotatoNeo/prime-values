@@ -11,13 +11,13 @@
       "mini-swe-agent-plus": 7
     },
     "actually_used_rg_configs": [
-      "/Users/siddarth/Documents/ChatGPT/prime-values/experiments/rg-mix-cluster2/results/configs/orchestrator.toml",
-      "/Users/siddarth/Documents/ChatGPT/prime-values/experiments/rg-mix-cluster2-100/resolved/orchestrator.toml"
+      "/example/prime-values/experiments/rg-mix-cluster2/results/configs/orchestrator.toml",
+      "/example/prime-values/experiments/rg-mix-cluster2-100/resolved/orchestrator.toml"
     ],
     "rg_identity": "Both use id=rg-mix-env, dataset_path=/data/rg-dataset, num_train_examples10000, num_eval_examples256, seed42. These saved historical runs are not to be rewritten or restarted. Future experiment defaults (group8, ancestral sampling, online W&B for substantive runs) are a separate standing user preference, not a reason to mutate historical evidence.",
     "used_current_sync_acceptance": "experiments/rl-safety/pipeline.py uses native reverse-text-v1, null subprocess harness, group2 and real actor/value runtime. experiments/episode-boundary/producer_smoke.py separately exercises real legacy joint-group scoring. Native RG is not yet covered by either proof.",
     "value_example": "examples/value_function/rl.toml still declares legacy reverse-text, so RG migration alone does not authorize removal of the legacy bridge.",
-    "rg_source": "/Users/siddarth/Documents/ChatGPT/prime-values/deps/rg-mix-env/{rg_mix_env.py,generate_rg_mix_dataset.py,pyproject.toml}",
+    "rg_source": "/example/prime-values/deps/rg-mix-env/{rg_mix_env.py,generate_rg_mix_dataset.py,pyproject.toml}",
     "rg_source_provenance": "Package version0.1.4; observed local files are not returned by git ls-files in the live checkout. Freeze their exact hashes/origin into the new package change before porting; do not claim they are pinned by live HEAD30bfbf30. inventory JSON records observed hashes. Do not modify the other chat's checkout.",
     "scorer_dependency": "Observed live uv.lock pins reasoning-gym0.1.25; rg-mix-env metadata only requires>=0.1.10. Keep the exact installed scoring dependency, not the loose floor, for parity. Current native verifier target remains b13ba60da63cea91389e7575766b7270d0d11fc5 and renderer remains bdb96b0c84a307e2b71c6a366c9d718c3ac7fe78."
   },

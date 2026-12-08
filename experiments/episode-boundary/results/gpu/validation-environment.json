@@ -8,8 +8,8 @@
     "apiVersion": "batch/v1",
     "kind": "Job",
     "metadata": {
-      "name": "pv-episode-sync-001",
-      "namespace": "siddarth",
+      "name": "example-job-5",
+      "namespace": "example-namespace",
       "labels": {
         "kueue.x-k8s.io/queue-name": "gpu"
       }
@@ -108,7 +108,7 @@
             {
               "name": "shared",
               "persistentVolumeClaim": {
-                "claimName": "prime-values-shared"
+                "claimName": "example-volume"
               }
             },
             {

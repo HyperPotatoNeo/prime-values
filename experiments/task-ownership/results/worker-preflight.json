@@ -1,5 +1,5 @@
 {
-  "verifier_module": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/task-ownership-verifiers/verifiers/v1/__init__.py",
+  "verifier_module": "/example/validation-workspace/work/task-ownership-verifiers/verifiers/v1/__init__.py",
   "client_load_count": 1,
   "worker_load_count": 0,
   "workers": [
@@ -78,7 +78,7 @@
     "network_allow": [
       "example.org"
     ],
-    "task_dir": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/task-ownership-results/worker-preflight-harbor-wire/harbor",
+    "task_dir": "/example/validation-workspace/work/task-ownership-results/worker-preflight-harbor-wire/harbor",
     "shared_local_artifact": true,
     "local_admitted": true,
     "missing_artifacts_rejected": true,

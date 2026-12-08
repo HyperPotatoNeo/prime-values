@@ -109,7 +109,7 @@
       ]
     },
     "wandb": null,
-    "output_dir": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/episode-producer/native-preflight/run",
+    "output_dir": "/example/validation-workspace/work/episode-producer/native-preflight/run",
     "matmul_precision": "high",
     "max_steps": 3,
     "enable_router_replay": false,
@@ -277,7 +277,7 @@
         "resume_step": null,
         "keep_last": 1
       },
-      "output_dir": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/episode-producer/native-preflight/run/value",
+      "output_dir": "/example/validation-workspace/work/episode-producer/native-preflight/run/value",
       "max_steps": null,
       "matmul_precision": "high",
       "dist_timeout_seconds": 3600,
@@ -466,7 +466,7 @@
     "rollout_transport": {
       "type": "filesystem"
     },
-    "output_dir": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/episode-producer/native-preflight/run/run_default",
+    "output_dir": "/example/validation-workspace/work/episode-producer/native-preflight/run/run_default",
     "tasks_per_minute": null,
     "batch_size": 8,
     "token_batch_size": null,
@@ -665,7 +665,7 @@
       "resume_step": null,
       "keep_last": 1
     },
-    "output_dir": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/episode-producer/native-preflight/run/value",
+    "output_dir": "/example/validation-workspace/work/episode-producer/native-preflight/run/value",
     "max_steps": null,
     "matmul_precision": "high",
     "dist_timeout_seconds": 3600,
@@ -683,7 +683,7 @@
     "env_vars": {}
   },
   "env_vars": {},
-  "output_dir": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/episode-producer/native-preflight/run",
+  "output_dir": "/example/validation-workspace/work/episode-producer/native-preflight/run",
   "clean_output_dir": false,
   "log": {
     "level": "debug",

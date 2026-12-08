@@ -69,7 +69,7 @@
   "external_inputs": {
     "dataset_archive": "work/native-rg-results/rg-cache.tar.gz",
     "dataset_archive_sha256": "18aac35bac5ea5a21afb0b78fdd3deac689a2213966f82197b469cb5e38333d3",
-    "dataset_source": "/data/rg-dataset on prime-values-shared (read-only unit9export)",
+    "dataset_source": "/data/rg-dataset on the private validation volume (read-only unit9export)",
     "tokenizer": "Qwen/Qwen3-4B-Instruct-2507 at cdbee75f17c01a7cc42f958dc650907174af0554",
     "unit9_evidence_sha256": "04506adf766de50bfa50f372ab9b94cdc9e712527b8b357415820bddbeeaf995"
   },

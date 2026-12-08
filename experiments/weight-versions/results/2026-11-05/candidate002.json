@@ -259,7 +259,7 @@
         "cli.py": "a1d17da3c676a4c4cfdb3b214563a5c7601d180a4e462d1fda974ebf2b36126c"
       }
     },
-    "source": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/weight-version-candidate",
+    "source": "/example/validation-workspace/work/weight-version-candidate",
     "files": {
       "src/prime_rl/orchestrator/envs.py": "17eae7989c3ecc3428a3cfe8e3d57a6945878a2fd182791dae6916a17fb27b8f",
       "src/prime_rl/orchestrator/episodes.py": "48c7dcd0e4cd521fe80a167c8ec5f4713af9ce01f973135e1b95c39e6ffd2ccb",

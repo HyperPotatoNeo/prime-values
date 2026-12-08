@@ -36,19 +36,19 @@
   ],
   "source_files": {
     "batch": {
-      "path": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/packing-swap-candidate/src/prime_rl/trainer/batch.py",
+      "path": "/example/validation-workspace/work/packing-swap-candidate/src/prime_rl/trainer/batch.py",
       "sha256": "278411fc2563b8e9c39f36280889e0035dad263b7aab145c596a1f8ceb65f97c"
     },
     "partition": {
-      "path": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/packing-swap-candidate/src/prime_rl/trainer/utils.py",
+      "path": "/example/validation-workspace/work/packing-swap-candidate/src/prime_rl/trainer/utils.py",
       "sha256": "743d1842fe70668c2c02c95ca39a2ad64e1ee9239c139dd2991476374bb5ba77"
     },
     "normalization": {
-      "path": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/packing-swap-candidate/src/prime_rl/trainer/rl/normalization.py",
+      "path": "/example/validation-workspace/work/packing-swap-candidate/src/prime_rl/trainer/rl/normalization.py",
       "sha256": "d87a11fd56f56b9a2488e172bb7d9a93d1695777b1bfe5af60f7c9283dc8442d"
     },
     "transport": {
-      "path": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/packing-swap-candidate/src/prime_rl/transport/types.py",
+      "path": "/example/validation-workspace/work/packing-swap-candidate/src/prime_rl/transport/types.py",
       "sha256": "23a721e4530a58dd6f65ae31457201d0c3f0ec7c396bb75abdc12d1a0ba008b7"
     }
   },

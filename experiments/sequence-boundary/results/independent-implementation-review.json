@@ -1,10 +1,10 @@
 {
   "status": "passed",
   "scope": "Independent source review plus bounded pure/config/ownership controls; actual producer/TrainSink parity execution belongs to runtime agent.",
-  "source_root": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/sequence-boundary-candidate",
+  "source_root": "/example/validation-workspace/work/sequence-boundary-candidate",
   "import_guards": {
-    "prime_rl.orchestrator.episodes": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/sequence-boundary-candidate/src/prime_rl/orchestrator/episodes.py",
-    "prime_rl.configs.orchestrator": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/sequence-boundary-candidate/packages/prime-rl-configs/src/prime_rl/configs/orchestrator.py"
+    "prime_rl.orchestrator.episodes": "/example/validation-workspace/work/sequence-boundary-candidate/src/prime_rl/orchestrator/episodes.py",
+    "prime_rl.configs.orchestrator": "/example/validation-workspace/work/sequence-boundary-candidate/packages/prime-rl-configs/src/prime_rl/configs/orchestrator.py"
   },
   "sha256": {
     "src/prime_rl/orchestrator/episodes.py": "73c3361690f1d93ea81e681cd58f0fc871607fcce9b54736e02b8b7ed3626abf",

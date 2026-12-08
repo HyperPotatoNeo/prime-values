@@ -20,8 +20,8 @@
   },
   "source_identity": {
     "verifiers": {
-      "loaded_root": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/native-producer-cpu/.venv/lib/python3.12/site-packages/verifiers",
-      "source_root": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/native-producer-candidate/deps/verifiers/verifiers",
+      "loaded_root": "/example/validation-workspace/work/native-producer-cpu/.venv/lib/python3.12/site-packages/verifiers",
+      "source_root": "/example/validation-workspace/work/native-producer-candidate/deps/verifiers/verifiers",
       "matched_python_files": {
         "__init__.py": "179215330ea684668f04c0b0ed02a4d256bfaf998cc3274fda17534dd42e7229",
         "v1/trace.py": "e9a5c1d7f69fee92d9344485392240b36f1d9368b55f4feed0d99f6ae59bae1a",
@@ -225,8 +225,8 @@
       }
     },
     "renderers": {
-      "loaded_root": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/native-producer-cpu/.venv/lib/python3.12/site-packages/renderers",
-      "source_root": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/native-producer-candidate/deps/renderers/renderers",
+      "loaded_root": "/example/validation-workspace/work/native-producer-cpu/.venv/lib/python3.12/site-packages/renderers",
+      "source_root": "/example/validation-workspace/work/native-producer-candidate/deps/renderers/renderers",
       "matched_python_files": {
         "laguna_s21.py": "f85b86398db32235aa7cfd1c4f97220a393592866c867732c979e5f97a04eb52",
         "configs.py": "e2ce14d1fbdab1f04680b022b9d6d225839cb4a757f200207605a76a1749970f",
@@ -264,8 +264,8 @@
       }
     },
     "pydantic_config": {
-      "loaded_root": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/native-producer-cpu/.venv/lib/python3.12/site-packages/pydantic_config",
-      "source_root": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/native-producer-candidate/deps/pydantic-config/src/pydantic_config",
+      "loaded_root": "/example/validation-workspace/work/native-producer-cpu/.venv/lib/python3.12/site-packages/pydantic_config",
+      "source_root": "/example/validation-workspace/work/native-producer-candidate/deps/pydantic-config/src/pydantic_config",
       "matched_python_files": {
         "__init__.py": "316e77ab858475dbe8b5d1f54ac76788d8ac71bad9ee566cfdcedefaa3d2b021",
         "cli.py": "a1d17da3c676a4c4cfdb3b214563a5c7601d180a4e462d1fda974ebf2b36126c"
