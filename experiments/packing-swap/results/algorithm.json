@@ -1,11 +1,11 @@
 {
   "source_files": {
     "baseline": {
-      "path": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/optimizer-resume-candidate/src/prime_rl/trainer/utils.py",
+      "path": "/example/validation-workspace/work/optimizer-resume-candidate/src/prime_rl/trainer/utils.py",
       "sha256": "a76db1a4aa903006ae553bd3ba20e2e95da0653984367c1338d3f9d01ba341c1"
     },
     "candidate": {
-      "path": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/packing-swap-candidate/src/prime_rl/trainer/utils.py",
+      "path": "/example/validation-workspace/work/packing-swap-candidate/src/prime_rl/trainer/utils.py",
       "sha256": "743d1842fe70668c2c02c95ca39a2ad64e1ee9239c139dd2991476374bb5ba77"
     }
   },

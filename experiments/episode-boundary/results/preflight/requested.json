@@ -1,5 +1,5 @@
 {
-  "output_dir": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/episode-producer/native-preflight/run",
+  "output_dir": "/example/validation-workspace/work/episode-producer/native-preflight/run",
   "model": {
     "name": "Qwen/Qwen3-4B-Instruct-2507"
   },

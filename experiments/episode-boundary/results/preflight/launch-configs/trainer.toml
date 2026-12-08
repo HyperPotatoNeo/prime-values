@@ -1,4 +1,4 @@
-output_dir = "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/episode-producer/native-preflight/run"
+output_dir = "/example/validation-workspace/work/episode-producer/native-preflight/run"
 matmul_precision = "high"
 max_steps = 3
 enable_router_replay = false

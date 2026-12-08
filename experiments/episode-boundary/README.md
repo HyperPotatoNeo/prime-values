@@ -28,7 +28,7 @@ Eight frozen-versus-current cases exactly match finalized credit, evaluator requ
 
 Four prompt cases produce twelve byte-identical leave-one-out prompts against `4b8ca528`, covering shared prompt ancestry, tools, reasoning, stop reasons, call ordering and group permutation. `compare_prompts.py` and `prompt-parity.json` record this narrower contract. Finish reasons now come from committed `ModelCall.node` references; unsuccessful calls without a node cannot change a peer's prompt.
 
-`results/cpu-summary.json` records the actual focused/config test counts and artifact hashes. The archived CPU environment uses editable dependency paths relative to its original scratch location; reconstruct it against the recorded source and dependency revisions. It is an evidence snapshot, not a portable install command from this directory.
+`results/cpu-summary.json` records the actual focused/config test counts and original artifact hashes. The [checksum table](../public-release/redactions.tsv) identifies the redacted copies. The archived CPU environment uses editable dependency paths relative to its original scratch location; reconstruct it against the recorded source and dependency revisions. It is an evidence snapshot, not a portable install command from this directory.
 
 ## Real-model lifecycle validation
 
@@ -46,7 +46,7 @@ The resolved configs retain ancestral sampling, group size 2, rollout/value batc
 
 Root review verified all 265 archived file hashes and all 319 runtime code/test/config fingerprints against the final checkout. Initial source verification covered 2,310 regular files plus two symlinks, and 24 renderer wheel Python files; regular file hashes were rechecked after training. Dedicated restart includes one narrowly classified expected inference-engine shutdown event. This is disclosed in its result, not treated as a training failure or ignored generically.
 
-Compact results are under `results/gpu/`. The full log/config evidence archive is 435,807 bytes, SHA-256 `927e19b27291e360c48c071e8a03a65959b24d4b129d84618a55335c3af90164`, at `prime-values-shared:/data/episode-sync-001/evidence.tar.gz`. Full Qwen optimizer/model checkpoints are excluded and reside only on disposable node-local storage; this archive is not a resumable model checkpoint. The node is temporarily retained for the next separately recorded synchronization unit.
+Compact results are under `results/gpu/`. The full log/config evidence archive is 435,807 bytes, SHA-256 `927e19b27291e360c48c071e8a03a65959b24d4b129d84618a55335c3af90164`. Full Qwen optimizer/model checkpoints are excluded and reside only on disposable node-local storage; this archive is not a resumable model checkpoint. The node is temporarily retained for the next separately recorded synchronization unit.
 
 Intermittent cluster inspection authentication failures were operational monitoring problems, separate from the completed training outcomes. A persistent authenticated connection recovered the final evidence. No administrator action or infrastructure-policy change was required.
 

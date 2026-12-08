@@ -150,11 +150,11 @@
   },
   "source_files": {
     "metrics": {
-      "path": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/metric-streaming-candidate/src/prime_rl/trainer/rl/metrics.py",
+      "path": "/example/validation-workspace/work/metric-streaming-candidate/src/prime_rl/trainer/rl/metrics.py",
       "sha256": "e6a2c960adbadd9c62f1946c3442252982ce88a8c2ee7475b0331c06374f3f36"
     },
     "summaries": {
-      "path": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/metric-streaming-candidate/src/prime_rl/trainer/utils.py",
+      "path": "/example/validation-workspace/work/metric-streaming-candidate/src/prime_rl/trainer/utils.py",
       "sha256": "a76db1a4aa903006ae553bd3ba20e2e95da0653984367c1338d3f9d01ba341c1"
     }
   },

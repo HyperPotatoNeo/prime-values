@@ -346,7 +346,7 @@
         "cli.py": "e03ba79549805ba6cff69930972c9f3fd0a4b2300e42b8459979933cb16212cc"
       }
     },
-    "source": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/native-producer-baseline",
+    "source": "/example/validation-workspace/work/native-producer-baseline",
     "files": {
       "src/prime_rl/orchestrator/envs.py": "720dd98c910b7f19a624f1b788ac68df4fde84b3acb64b54efb66bcd335b166e",
       "src/prime_rl/orchestrator/episodes.py": "b360e2c4c1fecd62cde87e620ac004726db60d8b440ac4a9acc7d686d07e6d94",

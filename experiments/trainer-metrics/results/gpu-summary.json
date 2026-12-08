@@ -2351,7 +2351,7 @@
     "harness_sha256": "61921a92198f1217c3a904a4dda495dc5727379d1efdeaa8e3fdf87d5db14f75"
   },
   "gpu_accounting": {
-    "retained_job": "pv-episode-sync-001",
+    "retained_job": "example-job-5",
     "allocation_reused": true,
     "unit5_phase_begin": "2026-11-06T02:33:38Z",
     "unit5_phase_end": "2026-11-06T02:34:33Z",

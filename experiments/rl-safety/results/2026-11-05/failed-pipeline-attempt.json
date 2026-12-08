@@ -1,7 +1,7 @@
 {
   "attempt": "pipeline-dedicated-3",
-  "job": "pv-rl-safety-001",
-  "pod": "pv-rl-safety-001-q9wrn",
+  "job": "example-job-2",
+  "pod": "example-pod-2",
   "reason": "OOMKilled",
   "exit_code": 137,
   "finished_at": "2026-11-05T23:07:48Z",

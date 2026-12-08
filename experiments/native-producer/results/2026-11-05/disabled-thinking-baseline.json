@@ -1,5 +1,5 @@
 {
-  "source": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/sequence-boundary-candidate/deps/renderers/renderers/qwen3.py",
+  "source": "/example/validation-workspace/work/sequence-boundary-candidate/deps/renderers/renderers/qwen3.py",
   "source_sha256": "dac2891e9eb7ea4a1abca18ed44e5e029f5e110d90f66729287f115a0da7b984",
   "harness_sha256": "895fdadbd7c83d06c52cdbd2e8b98e9413d35d2bd6424796d3b134a91a6d7966",
   "config": {

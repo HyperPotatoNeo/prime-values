@@ -9,7 +9,7 @@ post_batch_filters = [
     { type = "zero_advantage", enforce = true },
 ]
 collect_inference_metrics = true
-output_dir = "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/episode-producer/native-preflight/run/run_default"
+output_dir = "/example/validation-workspace/work/episode-producer/native-preflight/run/run_default"
 batch_size = 8
 max_inflight_rollouts = 8
 group_size = 2
@@ -55,7 +55,7 @@ gae_lambda = 1.0
 value_target_lambda = 1.0
 batch_size = 8
 warmup_updates = 2
-output_dir = "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/episode-producer/native-preflight/run/value"
+output_dir = "/example/validation-workspace/work/episode-producer/native-preflight/run/value"
 matmul_precision = "high"
 dist_timeout_seconds = 3600
 

@@ -1,6 +1,6 @@
 {
   "scope": "Read-only declared config inventory; repository examples are not evidence of executed runs. Separate RG entries correspond to saved research configs already referenced by the shared project handoff.",
-  "repository_root": "/Users/siddarth/Documents/Codex/2026-11-05/so-for-this-i-want-to/work/prime-values-analysis",
+  "repository_root": "/example/validation-workspace/work/prime-values-analysis",
   "config_files_scanned": 78,
   "environment_entries": [
     {
@@ -1539,27 +1539,27 @@
   "parse_errors": [],
   "research_sources": [
     {
-      "file": "/Users/siddarth/Documents/ChatGPT/prime-values/experiments/rg-mix-cluster2/results/configs/orchestrator.toml",
+      "file": "/example/prime-values/experiments/rg-mix-cluster2/results/configs/orchestrator.toml",
       "sha256": "9c818a96b52cd859aae99183b5a44b3caee2595f78f5e937f5d0bc66659dc748"
     },
     {
-      "file": "/Users/siddarth/Documents/ChatGPT/prime-values/experiments/rg-mix-cluster2-100/resolved/orchestrator.toml",
+      "file": "/example/prime-values/experiments/rg-mix-cluster2-100/resolved/orchestrator.toml",
       "sha256": "68593582f21f174b3bdd860d7e0083d308e7d3d1599fdf19728fefc19a53558a"
     },
     {
-      "file": "/Users/siddarth/Documents/ChatGPT/prime-values/deps/rg-mix-env/rg_mix_env.py",
+      "file": "/example/prime-values/deps/rg-mix-env/rg_mix_env.py",
       "sha256": "592950ed34eb49cf8eb397fd1baa7b6fbb6d1e8f92b3feea9e63bde01d7f9ea4"
     },
     {
-      "file": "/Users/siddarth/Documents/ChatGPT/prime-values/deps/rg-mix-env/pyproject.toml",
+      "file": "/example/prime-values/deps/rg-mix-env/pyproject.toml",
       "sha256": "6fa615efc43397614bb4e820255947bc918d42949a860b91cc16b11fcbff0386"
     },
     {
-      "file": "/Users/siddarth/Documents/ChatGPT/prime-values/deps/rg-mix-env/generate_rg_mix_dataset.py",
+      "file": "/example/prime-values/deps/rg-mix-env/generate_rg_mix_dataset.py",
       "sha256": "62c57de714c86f4fb61fd5ed8e8afdc10395c71cee488c1669718dafdd7fdf69"
     },
     {
-      "file": "/Users/siddarth/Documents/ChatGPT/prime-values/uv.lock",
+      "file": "/example/prime-values/uv.lock",
       "sha256": "4f41b64ac4ffd0b9626de55d9e75a85f1656815df1986d2b63a89075c0f17266"
     }
   ]

@@ -3,7 +3,7 @@
     "bytes": 435807,
     "sha256": "927e19b27291e360c48c071e8a03a65959b24d4b129d84618a55335c3af90164",
     "files_verified": 265,
-    "persistent_location": "prime-values-shared:/data/episode-sync-001/evidence.tar.gz",
+    "persistent_location": "private validation storage",
     "full_model_states_included": false
   },
   "current_code_hash_matches": 319,
